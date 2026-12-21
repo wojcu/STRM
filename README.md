@@ -26,7 +26,11 @@ Minimal browser-centric streaming system for small groups.
   dependencies.
 * **Host encoding** uses WebCodecs `VideoEncoder` (H.264, AVCC format, realtime
   latency mode, 1s keyframe interval). Settings for frame rate (30/60), max
-  output width, and bitrate/quality are in the host page.
+  output width, and bitrate/quality are in the host page. Frames are read from
+  the capture track with `MediaStreamTrackProcessor`, so streaming keeps running
+  when the host tab is switched to the background (hidden tabs pause
+  `requestAnimationFrame`/video-frame callbacks). Browsers without
+  `MediaStreamTrackProcessor` fall back to preview-driven frame callbacks.
 * **Server relay**: a small Rust (axum/tokio) server authenticates the single host
   connection with the generated token, fans out H.264 chunks over WebSocket to all
   viewers, caches the latest config and GOP so late joiners start immediately, and
@@ -73,6 +77,9 @@ CLI options:
 
 * A recent Chromium-based browser (Chrome/Edge), Safari 16.4+, or Firefox with
   WebCodecs support for both the host (`VideoEncoder`) and viewer (`VideoDecoder`).
+  Keeping the host stream alive while its tab is hidden requires
+  `MediaStreamTrackProcessor` (available in Chromium-based browsers); elsewhere
+  the host page falls back to visible-tab frame callbacks.
 * WebCodecs and screen capture require a secure context: use `localhost` or serve
   the page and server over **HTTPS/WSS**. For access from other devices over a LAN,
   pass `--tls-cert` and `--tls-key` (or terminate TLS in a reverse proxy) so the

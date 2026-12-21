@@ -493,7 +493,9 @@
     let previousViewerCount = 0;
     let encodingActive = false;
 
-    const scaleCanvas = document.createElement('canvas');
+    const scaleCanvas = typeof OffscreenCanvas === 'function'
+      ? new OffscreenCanvas(2, 2)
+      : document.createElement('canvas');
     const scaleCtx = scaleCanvas.getContext('2d');
 
     const supportError = (() => {
@@ -728,19 +730,39 @@
       hostSend(out);
     }
 
+    function nextTimestampUs(sourceTimestampUs) {
+      let timestampUs = Number.isFinite(sourceTimestampUs) && sourceTimestampUs >= 0
+        ? Math.round(sourceTimestampUs)
+        : Math.round(performance.now() * 1000);
+      if (timestampUs <= lastTimestampUs) timestampUs = lastTimestampUs + 1;
+      lastTimestampUs = timestampUs;
+      return timestampUs;
+    }
+
+    function submitFrame(frame) {
+      if (!encodingActive || !encoder || encoder.state !== 'configured') return;
+      const forceKey = needKeyframe || (frameCounter % keyIntervalFrames === 0);
+      try {
+        encoder.encode(frame, { keyFrame: forceKey });
+        frameCounter++;
+        if (forceKey) needKeyframe = false;
+      } catch (error) {
+        showHostError('Encode failed: ' + (error && error.message ? error.message : error));
+      }
+    }
+
     function encodeCurrentFrame(metadata) {
       if (!encodingActive || !encoder || encoder.state !== 'configured') return;
       if (encoder.encodeQueueSize > 3) return; // drop frame rather than build latency
       if (hostPreview.readyState < 2 || !hostPreview.videoWidth) return;
 
-      let timestampUs;
+      let sourceTimestampUs;
       if (metadata && typeof metadata.mediaTime === 'number' && Number.isFinite(metadata.mediaTime)) {
-        timestampUs = Math.round(metadata.mediaTime * 1000000);
+        sourceTimestampUs = metadata.mediaTime * 1000000;
       } else {
-        timestampUs = Math.round(performance.now() * 1000);
+        sourceTimestampUs = performance.now() * 1000;
       }
-      if (timestampUs <= lastTimestampUs) timestampUs = lastTimestampUs + 1;
-      lastTimestampUs = timestampUs;
+      const timestampUs = nextTimestampUs(sourceTimestampUs);
 
       let frame;
       try {
@@ -753,16 +775,86 @@
       } catch (_) {
         return;
       }
-
-      const forceKey = needKeyframe || (frameCounter % keyIntervalFrames === 0);
       try {
-        encoder.encode(frame, { keyFrame: forceKey });
-        frameCounter++;
-        if (forceKey) needKeyframe = false;
-      } catch (error) {
-        showHostError('Encode failed: ' + (error && error.message ? error.message : error));
+        submitFrame(frame);
       } finally {
         try { frame.close(); } catch (_) {}
+      }
+    }
+
+    function encodeTrackFrame(sourceFrame) {
+      if (!encodingActive || !encoder || encoder.state !== 'configured') return;
+      if (encoder.encodeQueueSize > 3) return;
+      const timestampUs = nextTimestampUs(sourceFrame.timestamp);
+
+      let frame;
+      try {
+        if (sourceFrame.displayWidth === targetW && sourceFrame.displayHeight === targetH) {
+          frame = sourceFrame.timestamp === timestampUs
+            ? sourceFrame
+            : new VideoFrame(sourceFrame, { timestamp: timestampUs });
+        } else {
+          scaleCtx.drawImage(sourceFrame, 0, 0, targetW, targetH);
+          frame = new VideoFrame(scaleCanvas, { timestamp: timestampUs });
+        }
+      } catch (_) {
+        return;
+      }
+      try {
+        submitFrame(frame);
+      } finally {
+        if (frame !== sourceFrame) {
+          try { frame.close(); } catch (_) {}
+        }
+      }
+    }
+
+    async function pumpTrackWithProcessor(track) {
+      let processor;
+      try {
+        processor = new MediaStreamTrackProcessor({ track });
+      } catch (_) {
+        scheduleNextFrame();
+        return;
+      }
+      const reader = processor.readable.getReader();
+      const pump = { type: 'processor', reader, active: true };
+      pumpHandle = pump;
+      let fellBack = false;
+      try {
+        while (pump.active && encodingActive) {
+          const { value: frame, done } = await reader.read();
+          if (done) break;
+          try {
+            if (pump.active && encodingActive) {
+              encodeTrackFrame(frame);
+            }
+          } finally {
+            try { frame.close(); } catch (_) {}
+          }
+        }
+      } catch (_) {
+        // If the processor is unavailable or interrupted, keep streaming via
+        // the preview-based pump rather than ending capture.
+        if (pump.active && encodingActive) {
+          fellBack = true;
+          pumpHandle = null;
+          scheduleNextFrame();
+        }
+      } finally {
+        try { reader.releaseLock(); } catch (_) {}
+        if (pumpHandle === pump) pumpHandle = null;
+        if (!fellBack && pump.active && encodingActive) {
+          scheduleNextFrame();
+        }
+      }
+    }
+
+    function startPump(track) {
+      if (typeof MediaStreamTrackProcessor === 'function') {
+        pumpTrackWithProcessor(track);
+      } else {
+        scheduleNextFrame();
       }
     }
 
@@ -791,14 +883,18 @@
 
     function cancelPump() {
       if (!pumpHandle) return;
+      const pump = pumpHandle;
       try {
-        if (pumpHandle.type === 'rvfc' && typeof hostPreview.cancelVideoFrameCallback === 'function') {
-          hostPreview.cancelVideoFrameCallback(pumpHandle.id);
-        } else if (pumpHandle.type === 'raf') {
-          cancelAnimationFrame(pumpHandle.id);
+        if (pump.type === 'processor') {
+          pump.active = false;
+          pump.reader.cancel().catch(() => {});
+        } else if (pump.type === 'rvfc' && typeof hostPreview.cancelVideoFrameCallback === 'function') {
+          hostPreview.cancelVideoFrameCallback(pump.id);
+        } else if (pump.type === 'raf') {
+          cancelAnimationFrame(pump.id);
         }
       } catch (_) {}
-      pumpHandle = null;
+      if (pumpHandle === pump) pumpHandle = null;
     }
 
     function waitForVideoDimensions() {
@@ -938,7 +1034,7 @@
       $('#host-codec').textContent = codecLabel(activeCodec);
       $('#host-bitrate').textContent = (bitrate / 1000000).toFixed(1) + ' Mbps';
       updateHostUi();
-      scheduleNextFrame();
+      startPump(track);
     }
 
     function stopStreaming(notifyServer) {
