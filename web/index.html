@@ -1,0 +1,1355 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MicroStream</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b0e14;
+    --surface: #121722;
+    --surface-2: #1a2130;
+    --border: #2a3447;
+    --fg: #e8edf7;
+    --muted: #8b97ad;
+    --accent: #4f8cff;
+    --accent-hover: #6a9eff;
+    --success: #34d399;
+    --warning: #fbbf24;
+    --error: #f87171;
+    --radius: 12px;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--fg); }
+  body { font-size: 15px; line-height: 1.45; }
+  [hidden] { display: none !important; }
+  button, select, input { font: inherit; color: inherit; }
+  .muted { color: var(--muted); }
+  .error { color: var(--error); }
+  .hint { color: var(--muted); font-size: 13px; margin: 12px 0 0; }
+
+  /* ---------- Host ---------- */
+  .host-wrap {
+    min-height: 100%;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 32px 16px;
+    background:
+      radial-gradient(900px 500px at 15% -10%, rgba(79, 140, 255, 0.12), transparent 60%),
+      var(--bg);
+  }
+  .host-card {
+    width: min(860px, 100%);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 24px;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+  }
+  .brand {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 18px;
+  }
+  .brand h1 { margin: 0; font-size: 22px; letter-spacing: -0.01em; display: flex; align-items: center; gap: 10px; }
+  .brand p { margin: 4px 0 0; font-size: 13px; }
+  .role-pill {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(79, 140, 255, 0.16);
+    color: var(--accent);
+    border: 1px solid rgba(79, 140, 255, 0.35);
+  }
+  .host-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 11px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: inline-block; flex: none; }
+  .host-status.live .dot { background: var(--success); box-shadow: 0 0 0 4px rgba(52, 211, 153, 0.16); }
+  .host-status.busy .dot { background: var(--warning); }
+
+  .preview-box {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #05070b;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .preview-box video {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #05070b;
+    display: block;
+  }
+  .preview-empty {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--muted);
+    font-size: 14px;
+    background:
+      repeating-linear-gradient(135deg, rgba(255,255,255,0.025) 0 12px, transparent 12px 24px),
+      #05070b;
+  }
+
+  .stats-row {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    margin-top: 14px;
+  }
+  .stat {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    min-width: 0;
+  }
+  .stat-label { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .stat-value { display: block; margin-top: 3px; font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .controls {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 16px;
+  }
+  .field { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted); }
+  select, .link-input {
+    width: 100%;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 9px 10px;
+    color: var(--fg);
+    outline: none;
+  }
+  select:focus, .link-input:focus { border-color: var(--accent); }
+  select:disabled { opacity: 0.55; cursor: not-allowed; }
+
+  .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 18px; }
+  .btn {
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    border-radius: 9px;
+    padding: 10px 16px;
+    cursor: pointer;
+    font-weight: 600;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+  .btn:hover:not(:disabled) { border-color: #3a4862; background: #202a3d; }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  .conn { font-size: 13px; color: var(--muted); margin-left: auto; }
+  .conn.ok { color: var(--success); }
+  .conn.bad { color: var(--warning); }
+  .link-row { margin-top: 16px; }
+  .link-row label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .link-input { font-size: 13px; color: var(--muted); }
+
+  /* ---------- Viewer ---------- */
+  .viewer-wrap { position: fixed; inset: 0; background: #000; }
+  .stage { position: relative; width: 100%; height: 100%; overflow: hidden; background: #000; }
+  #viewer-canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+    object-fit: contain;
+    background: #000;
+  }
+  .overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(5, 8, 13, 0.72);
+    padding: 24px;
+    text-align: center;
+  }
+  .overlay-card { max-width: 460px; }
+  .overlay-title { font-size: 17px; font-weight: 600; }
+  .overlay-sub { margin-top: 7px; font-size: 13px; color: var(--muted); }
+  .spinner {
+    width: 26px;
+    height: 26px;
+    margin: 0 auto 12px;
+    border: 2px solid rgba(255, 255, 255, 0.16);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin 0.9s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+
+  .hud {
+    position: absolute;
+    left: 0;
+    right: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 14px;
+    pointer-events: none;
+    transition: opacity 0.2s ease;
+  }
+  .hud > * { pointer-events: auto; }
+  .hud-top { top: 0; background: linear-gradient(to bottom, rgba(0, 0, 0, 0.55), transparent); }
+  .hud-bottom { bottom: 0; background: linear-gradient(to top, rgba(0, 0, 0, 0.45), transparent); min-height: 42px; }
+  .hud-left, .hud-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .live-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: rgba(12, 16, 24, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: #cbd5e1;
+  }
+  .live-pill.live { color: #fff; }
+  .live-pill.live .dot { background: var(--success); box-shadow: 0 0 0 4px rgba(52, 211, 153, 0.18); }
+  .live-pill.connecting .dot { background: var(--warning); }
+  .hud-meta { font-size: 12px; color: #cbd5e1; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6); }
+  .hud-count {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: rgba(12, 16, 24, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    font-size: 12px;
+    color: #e2e8f0;
+  }
+  .btn.icon { padding: 7px 11px; font-size: 12px; background: rgba(12, 16, 24, 0.78); border-color: rgba(255, 255, 255, 0.14); color: #e2e8f0; }
+  #viewer-status-small { color: var(--muted); font-size: 12px; }
+
+  @media (max-width: 640px) {
+    .host-wrap { padding: 12px; }
+    .host-card { padding: 16px; border-radius: 12px; }
+    .brand { flex-direction: column; }
+    .stats-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .controls { grid-template-columns: 1fr; }
+    .conn { margin-left: 0; width: 100%; }
+  }
+</style>
+</head>
+<body>
+
+<!-- ===================== Host view ===================== -->
+<div id="host-view" class="host-wrap" hidden>
+  <main class="host-card">
+    <header class="brand">
+      <div>
+        <h1>MicroStream <span class="role-pill">Host</span></h1>
+        <p class="muted">Share a window, tab, or your whole desktop with viewers.</p>
+      </div>
+      <div id="host-badge" class="host-status"><span class="dot"></span><span id="host-state-text">Idle</span></div>
+    </header>
+
+    <section class="preview-box">
+      <video id="host-preview" autoplay muted playsinline></video>
+      <div id="preview-empty" class="preview-empty">No capture active</div>
+    </section>
+
+    <section class="stats-row">
+      <div class="stat"><span class="stat-label">Viewers</span><span class="stat-value" id="host-viewers">0</span></div>
+      <div class="stat"><span class="stat-label">Output</span><span class="stat-value" id="host-output">—</span></div>
+      <div class="stat"><span class="stat-label">Encoder</span><span class="stat-value" id="host-codec">—</span></div>
+      <div class="stat"><span class="stat-label">Bitrate</span><span class="stat-value" id="host-bitrate">—</span></div>
+    </section>
+
+    <section class="controls">
+      <label class="field">Frame rate
+        <select id="host-fps">
+          <option value="60" selected>60 fps</option>
+          <option value="30">30 fps</option>
+        </select>
+      </label>
+      <label class="field">Max resolution
+        <select id="host-maxwidth">
+          <option value="0">Source (native)</option>
+          <option value="1920" selected>1920px wide</option>
+          <option value="2560">2560px wide</option>
+          <option value="1280">1280px wide</option>
+        </select>
+      </label>
+      <label class="field">Quality
+        <select id="host-bitrate-select">
+          <option value="0" selected>Auto</option>
+          <option value="2000">2 Mbps</option>
+          <option value="4000">4 Mbps</option>
+          <option value="8000">8 Mbps</option>
+          <option value="12000">12 Mbps</option>
+          <option value="20000">20 Mbps</option>
+        </select>
+      </label>
+    </section>
+
+    <p class="hint">Starting asks the browser to pick a window, tab, or entire screen. Settings are locked while live; stop streaming to change source or settings.</p>
+
+    <section class="actions">
+      <button id="host-toggle" class="btn primary">Start streaming</button>
+      <button id="host-stop" class="btn" hidden>Stop streaming</button>
+      <span id="host-conn" class="conn">Connecting…</span>
+    </section>
+
+    <p id="host-error" class="error" hidden></p>
+
+    <div class="link-row">
+      <label for="host-share-link">Viewer link</label>
+      <input id="host-share-link" class="link-input" type="text" readonly>
+    </div>
+  </main>
+</div>
+
+<!-- ===================== Viewer view ===================== -->
+<div id="viewer-view" class="viewer-wrap" hidden>
+  <div id="stage" class="stage">
+    <canvas id="viewer-canvas" width="1280" height="720"></canvas>
+    <div id="viewer-overlay" class="overlay">
+      <div class="overlay-card">
+        <div id="viewer-spinner" class="spinner"></div>
+        <div id="viewer-message" class="overlay-title">Connecting…</div>
+        <div id="viewer-sub" class="overlay-sub"></div>
+      </div>
+    </div>
+    <div class="hud hud-top">
+      <div class="hud-left">
+        <span id="viewer-live-pill" class="live-pill"><span class="dot"></span><span id="viewer-live-text">Offline</span></span>
+        <span id="viewer-video-info" class="hud-meta"></span>
+      </div>
+      <div class="hud-right">
+        <span class="hud-count"><span id="viewer-count">0</span>&nbsp;watching</span>
+        <button id="viewer-fullscreen" class="btn icon" type="button" title="Toggle fullscreen" hidden>Fullscreen</button>
+      </div>
+    </div>
+    <div class="hud hud-bottom">
+      <span id="viewer-status-small" class="hud-meta"></span>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  const MSG_CONFIG = 1;
+  const MSG_FRAME = 2;
+  const CONFIG_HEADER_LEN = 17;
+  const FRAME_HEADER_LEN = 14;
+  const $ = (selector) => document.querySelector(selector);
+
+  const params = new URLSearchParams(window.location.search);
+  const hostToken = params.get('token') || '';
+  const isHost = hostToken.length > 0;
+  const serverParam = params.get('server');
+  let serverBase = '';
+  if (serverParam && serverParam.trim()) {
+    serverBase = serverParam.trim().replace(/\/+$/, '');
+  } else if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+    serverBase = window.location.origin;
+  }
+  const wsBase = serverBase
+    ? serverBase.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
+    : '';
+  const wsUrl = (query) => wsBase + '/ws' + (query ? '?' + query : '');
+
+  function parseConfigMessage(buffer) {
+    if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < CONFIG_HEADER_LEN) return null;
+    const dv = new DataView(buffer);
+    if (dv.getUint8(0) !== MSG_CONFIG) return null;
+    const width = dv.getUint32(1);
+    const height = dv.getUint32(5);
+    const fps = dv.getUint32(9);
+    const avccLen = dv.getUint32(13);
+    if (buffer.byteLength !== CONFIG_HEADER_LEN + avccLen) return null;
+    if (width === 0 || height === 0 || fps === 0) return null;
+    const avcc = new Uint8Array(buffer, CONFIG_HEADER_LEN, avccLen).slice();
+    if (avcc.length < 7 || avcc[0] !== 1) return null;
+    const codec = 'avc1.' + [avcc[1], avcc[2], avcc[3]]
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    return { width, height, fps, avcc, codec };
+  }
+
+  function parseFrameMessage(buffer) {
+    if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < FRAME_HEADER_LEN) return null;
+    const dv = new DataView(buffer);
+    if (dv.getUint8(0) !== MSG_FRAME) return null;
+    const flags = dv.getUint8(1);
+    const timestampUs = Number(dv.getBigUint64(2));
+    const len = dv.getUint32(10);
+    if (buffer.byteLength !== FRAME_HEADER_LEN + len || len === 0) return null;
+    return {
+      key: (flags & 1) === 1,
+      timestampUs,
+      data: new Uint8Array(buffer, FRAME_HEADER_LEN, len),
+    };
+  }
+
+  function buildConfigMessage(width, height, fps, avcc) {
+    const out = new Uint8Array(CONFIG_HEADER_LEN + avcc.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint8(0, MSG_CONFIG);
+    dv.setUint32(1, width);
+    dv.setUint32(5, height);
+    dv.setUint32(9, fps);
+    dv.setUint32(13, avcc.length);
+    out.set(avcc, CONFIG_HEADER_LEN);
+    return out;
+  }
+
+  function bytesEqual(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  function randomId() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+      return window.crypto.randomUUID();
+    }
+    return 'v-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+  }
+
+  // =====================================================================
+  // Host
+  // =====================================================================
+  if (isHost) {
+    document.title = 'MicroStream Host';
+    $('#host-view').hidden = false;
+
+    const hostPreview = $('#host-preview');
+    const hostToggle = $('#host-toggle');
+    const hostStop = $('#host-stop');
+    const hostError = $('#host-error');
+    const hostConn = $('#host-conn');
+    const hostBadge = $('#host-badge');
+    const hostStateText = $('#host-state-text');
+    const hostShareLink = $('#host-share-link');
+    const settingsControls = [
+      $('#host-fps'),
+      $('#host-maxwidth'),
+      $('#host-bitrate-select'),
+    ];
+
+    let hostWs = null;
+    let hostWsOpen = false;
+    let hostReconnectTimer = null;
+    let hostReconnectAttempt = 0;
+    let hostEverConnected = false;
+
+    let capturing = false;
+    let starting = false;
+    let displayStream = null;
+    let displayTrack = null;
+    let encoder = null;
+    let configMessage = null;
+    let lastAvcc = null;
+    let configNeedsSend = false;
+    let needKeyframe = true;
+    let missingConfigWarned = false;
+    let frameCounter = 0;
+    let keyIntervalFrames = 60;
+    let lastTimestampUs = -1;
+    let targetW = 0;
+    let targetH = 0;
+    let targetFps = 60;
+    let pumpHandle = null;
+    let activeCodec = '';
+    let previousViewerCount = 0;
+    let encodingActive = false;
+
+    const scaleCanvas = document.createElement('canvas');
+    const scaleCtx = scaleCanvas.getContext('2d');
+
+    const supportError = (() => {
+      if (!window.isSecureContext) {
+        return 'Screen capture and WebCodecs require HTTPS or localhost.';
+      }
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+        return 'This browser does not support screen/window capture (getDisplayMedia).';
+      }
+      if (!('VideoEncoder' in window)) {
+        return 'This browser does not support WebCodecs VideoEncoder. Use a recent Chrome, Edge, Safari, or Firefox.';
+      }
+      return '';
+    })();
+
+    function showHostError(message) {
+      if (!message) {
+        hostError.hidden = true;
+        hostError.textContent = '';
+        return;
+      }
+      hostError.hidden = false;
+      hostError.textContent = message;
+    }
+
+    function setHostConn(text, cls) {
+      hostConn.textContent = text;
+      hostConn.className = 'conn' + (cls ? ' ' + cls : '');
+    }
+
+    function updateHostUi() {
+      const live = capturing && !starting;
+      hostBadge.classList.toggle('live', live);
+      hostBadge.classList.toggle('busy', starting);
+      hostStateText.textContent = starting ? 'Starting…' : (capturing ? 'Live' : 'Idle');
+      hostToggle.hidden = capturing || starting;
+      hostStop.hidden = !capturing && !starting;
+      hostToggle.disabled = starting || !!supportError;
+      hostStop.disabled = starting;
+      for (const control of settingsControls) {
+        control.disabled = capturing || starting;
+      }
+      $('#preview-empty').hidden = capturing || starting;
+    }
+
+    function codecLabel(codec) {
+      const hex = codec.split('.')[1] || '';
+      const profile = hex.slice(0, 2);
+      if (profile === '42') return 'H.264 Baseline';
+      if (profile === '64') return 'H.264 High';
+      return 'H.264';
+    }
+
+    function setViewerShareLink() {
+      const base = (window.location.origin && window.location.origin !== 'null'
+        ? window.location.origin + window.location.pathname
+        : window.location.href.split('?')[0]);
+      const url = serverBase
+        ? base + '?server=' + encodeURIComponent(serverBase)
+        : base;
+      hostShareLink.value = url;
+    }
+
+    function connectHost() {
+      if (!wsBase) {
+        setHostConn('Missing server URL', 'bad');
+        showHostError('Missing server URL. Open this page with ?server=<server-url>&token=<host-token>.');
+        return;
+      }
+      if (hostReconnectTimer) {
+        clearTimeout(hostReconnectTimer);
+        hostReconnectTimer = null;
+      }
+      let ws;
+      try {
+        ws = new WebSocket(wsUrl('token=' + encodeURIComponent(hostToken)));
+      } catch (error) {
+        scheduleHostReconnect();
+        return;
+      }
+      ws.binaryType = 'arraybuffer';
+      hostWs = ws;
+      setHostConn('Connecting…', '');
+      ws.onopen = () => {
+        if (hostWs !== ws) return;
+        hostWsOpen = true;
+        hostEverConnected = true;
+        hostReconnectAttempt = 0;
+        setHostConn('Connected', 'ok');
+        showHostError('');
+        if (capturing && configMessage) {
+          // New server session: re-announce config, then force a keyframe.
+          configNeedsSend = true;
+          needKeyframe = true;
+          if (hostSend(configMessage)) configNeedsSend = false;
+        }
+      };
+      ws.onmessage = (event) => {
+        if (hostWs !== ws || typeof event.data !== 'string') return;
+        let message;
+        try {
+          message = JSON.parse(event.data);
+        } catch (_) {
+          return;
+        }
+        if (message.type === 'status') {
+          const count = Number(message.viewer_count) || 0;
+          $('#host-viewers').textContent = String(count);
+          if (count > previousViewerCount && capturing) {
+            needKeyframe = true;
+          }
+          previousViewerCount = count;
+        } else if (message.type === 'error') {
+          showHostError(message.error || 'Server error');
+        }
+      };
+      ws.onclose = () => {
+        if (hostWs !== ws) return;
+        hostWs = null;
+        hostWsOpen = false;
+        setHostConn('Reconnecting…', 'bad');
+        scheduleHostReconnect();
+      };
+      ws.onerror = () => {};
+    }
+
+    function scheduleHostReconnect() {
+      if (hostReconnectTimer) return;
+      const delay = Math.min(4000, 400 * Math.pow(2, hostReconnectAttempt)) + Math.random() * 200;
+      hostReconnectAttempt++;
+      hostReconnectTimer = setTimeout(() => {
+        hostReconnectTimer = null;
+        connectHost();
+      }, delay);
+      if (!hostEverConnected && hostReconnectAttempt >= 3) {
+        showHostError('Could not connect as host. Check the server URL and host token in this page URL.');
+      }
+    }
+
+    function pickLevel(width, height, fps) {
+      const mbs = Math.ceil(width / 16) * Math.ceil(height / 16);
+      const mbps = mbs * fps;
+      if (mbs <= 3600 && mbps <= 108000) return '1f';   // 3.1
+      if (mbs <= 8192 && mbps <= 245760) return '28';   // 4.0
+      if (mbs <= 8704 && mbps <= 522240) return '2a';   // 4.2
+      if (mbs <= 22080 && mbps <= 589824) return '32';  // 5.0
+      if (mbs <= 36864 && mbps <= 2073600) return '34'; // 5.2
+      return null;
+    }
+
+    async function pickEncoderConfig(width, height, fps, bitrate) {
+      const level = pickLevel(width, height, fps);
+      if (!level) return null;
+      const candidates = [
+        'avc1.42e0' + level, // Constrained Baseline
+        'avc1.6400' + level, // High
+        'avc1.4200' + level, // Baseline
+      ];
+      for (const codec of candidates) {
+        const config = {
+          codec,
+          width,
+          height,
+          bitrate,
+          framerate: fps,
+          latencyMode: 'realtime',
+          avc: { format: 'avc' },
+        };
+        try {
+          const support = await VideoEncoder.isConfigSupported(config);
+          if (support && support.supported) {
+            return { config, codec };
+          }
+        } catch (_) {}
+      }
+      return null;
+    }
+
+    function chooseBitrate(width, height, fps) {
+      // Select values are in kbps (e.g. 4000 -> 4 Mbps).
+      const selected = Number($('#host-bitrate-select').value) || 0;
+      if (selected > 0) return selected * 1000;
+      return Math.max(1000000, Math.min(20000000, Math.round(width * height * fps * 0.07)));
+    }
+
+    function hostSend(data) {
+      if (!hostWsOpen || !hostWs || hostWs.readyState !== WebSocket.OPEN) return false;
+      try {
+        hostWs.send(data);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function onEncodedChunk(chunk, metadata) {
+      if (!capturing) return;
+      const decoderConfig = metadata && metadata.decoderConfig;
+      if (decoderConfig && decoderConfig.description) {
+        const description = decoderConfig.description;
+        const avcc = description instanceof ArrayBuffer
+          ? new Uint8Array(description)
+          : new Uint8Array(description.buffer, description.byteOffset, description.byteLength);
+        if (!bytesEqual(avcc, lastAvcc)) {
+          lastAvcc = avcc.slice();
+          configMessage = buildConfigMessage(targetW, targetH, targetFps, lastAvcc);
+          configNeedsSend = true;
+        }
+      }
+      if (!configMessage) {
+        if (!missingConfigWarned) {
+          missingConfigWarned = true;
+          showHostError('Browser encoder did not provide a decoder description (avcC); viewers cannot decode.');
+        }
+        return;
+      }
+      if (!hostWsOpen) return;
+      if (configNeedsSend) {
+        if (!hostSend(configMessage)) return;
+        configNeedsSend = false;
+      }
+      const len = chunk.byteLength;
+      const out = new Uint8Array(FRAME_HEADER_LEN + len);
+      const dv = new DataView(out.buffer);
+      dv.setUint8(0, MSG_FRAME);
+      dv.setUint8(1, chunk.type === 'key' ? 1 : 0);
+      let timestampUs = Math.round(chunk.timestamp);
+      if (!Number.isFinite(timestampUs) || timestampUs < 0) timestampUs = 0;
+      dv.setBigUint64(2, BigInt(timestampUs));
+      dv.setUint32(10, len);
+      chunk.copyTo(out.subarray(FRAME_HEADER_LEN));
+      hostSend(out);
+    }
+
+    function encodeCurrentFrame(metadata) {
+      if (!encodingActive || !encoder || encoder.state !== 'configured') return;
+      if (encoder.encodeQueueSize > 3) return; // drop frame rather than build latency
+      if (hostPreview.readyState < 2 || !hostPreview.videoWidth) return;
+
+      let timestampUs;
+      if (metadata && typeof metadata.mediaTime === 'number' && Number.isFinite(metadata.mediaTime)) {
+        timestampUs = Math.round(metadata.mediaTime * 1000000);
+      } else {
+        timestampUs = Math.round(performance.now() * 1000);
+      }
+      if (timestampUs <= lastTimestampUs) timestampUs = lastTimestampUs + 1;
+      lastTimestampUs = timestampUs;
+
+      let frame;
+      try {
+        if (hostPreview.videoWidth === targetW && hostPreview.videoHeight === targetH) {
+          frame = new VideoFrame(hostPreview, { timestamp: timestampUs });
+        } else {
+          scaleCtx.drawImage(hostPreview, 0, 0, targetW, targetH);
+          frame = new VideoFrame(scaleCanvas, { timestamp: timestampUs });
+        }
+      } catch (_) {
+        return;
+      }
+
+      const forceKey = needKeyframe || (frameCounter % keyIntervalFrames === 0);
+      try {
+        encoder.encode(frame, { keyFrame: forceKey });
+        frameCounter++;
+        if (forceKey) needKeyframe = false;
+      } catch (error) {
+        showHostError('Encode failed: ' + (error && error.message ? error.message : error));
+      } finally {
+        try { frame.close(); } catch (_) {}
+      }
+    }
+
+    function scheduleNextFrame() {
+      if (!encodingActive) return;
+      if (typeof hostPreview.requestVideoFrameCallback === 'function') {
+        pumpHandle = {
+          type: 'rvfc',
+          id: hostPreview.requestVideoFrameCallback((_now, metadata) => {
+            if (!encodingActive) return;
+            encodeCurrentFrame(metadata);
+            scheduleNextFrame();
+          }),
+        };
+      } else {
+        pumpHandle = {
+          type: 'raf',
+          id: requestAnimationFrame(() => {
+            if (!encodingActive) return;
+            encodeCurrentFrame(null);
+            scheduleNextFrame();
+          }),
+        };
+      }
+    }
+
+    function cancelPump() {
+      if (!pumpHandle) return;
+      try {
+        if (pumpHandle.type === 'rvfc' && typeof hostPreview.cancelVideoFrameCallback === 'function') {
+          hostPreview.cancelVideoFrameCallback(pumpHandle.id);
+        } else if (pumpHandle.type === 'raf') {
+          cancelAnimationFrame(pumpHandle.id);
+        }
+      } catch (_) {}
+      pumpHandle = null;
+    }
+
+    function waitForVideoDimensions() {
+      if (hostPreview.videoWidth > 0 && hostPreview.videoHeight > 0) {
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        let finished = false;
+        const finish = () => {
+          if (finished) return;
+          finished = true;
+          hostPreview.removeEventListener('loadedmetadata', finish);
+          resolve();
+        };
+        hostPreview.addEventListener('loadedmetadata', finish);
+        setTimeout(finish, 2000);
+      });
+    }
+
+    function onTrackEnded() {
+      stopStreaming(true);
+    }
+
+    async function startStreaming() {
+      if (starting || capturing) return;
+      showHostError('');
+      if (supportError) {
+        showHostError(supportError);
+        return;
+      }
+      starting = true;
+      updateHostUi();
+
+      const fps = Number($('#host-fps').value) || 60;
+      const maxWidth = Number($('#host-maxwidth').value) || 0;
+      const videoConstraints = { frameRate: { ideal: fps, max: fps } };
+      if (maxWidth > 0) {
+        videoConstraints.width = { max: maxWidth };
+        videoConstraints.height = { max: maxWidth };
+      }
+
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({ video: videoConstraints, audio: false });
+      } catch (error) {
+        starting = false;
+        updateHostUi();
+        if (error && (error.name === 'NotAllowedError' || error.name === 'AbortError')) {
+          showHostError('Screen capture was cancelled or permission was denied.');
+        } else {
+          showHostError('Could not start capture: ' + (error && error.message ? error.message : error));
+        }
+        return;
+      }
+
+      const track = stream.getVideoTracks()[0];
+      if (!track) {
+        stream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
+        starting = false;
+        updateHostUi();
+        showHostError('The capture stream did not contain a video track.');
+        return;
+      }
+
+      hostPreview.srcObject = stream;
+      try {
+        await hostPreview.play();
+      } catch (_) {}
+      await waitForVideoDimensions();
+
+      const settings = track.getSettings ? track.getSettings() : {};
+      const sourceWidth = Number(settings.width) || hostPreview.videoWidth || 1280;
+      const sourceHeight = Number(settings.height) || hostPreview.videoHeight || 720;
+
+      let width = sourceWidth;
+      let height = sourceHeight;
+      if (maxWidth > 0 && width > maxWidth) {
+        height = Math.round(height * (maxWidth / width));
+        width = maxWidth;
+      }
+      width = Math.max(2, width - (width % 2));
+      height = Math.max(2, height - (height % 2));
+
+      const bitrate = chooseBitrate(width, height, fps);
+      const picked = await pickEncoderConfig(width, height, fps, bitrate);
+      if (!picked) {
+        stream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
+        hostPreview.srcObject = null;
+        starting = false;
+        updateHostUi();
+        showHostError('No supported H.264 encoder configuration (avc1) is available in this browser.');
+        return;
+      }
+
+      targetW = width;
+      targetH = height;
+      targetFps = fps;
+      scaleCanvas.width = width;
+      scaleCanvas.height = height;
+      configMessage = null;
+      lastAvcc = null;
+      configNeedsSend = false;
+      needKeyframe = true;
+      missingConfigWarned = false;
+      frameCounter = 0;
+      keyIntervalFrames = Math.max(1, Math.round(fps));
+      lastTimestampUs = -1;
+      activeCodec = picked.codec;
+
+      const newEncoder = new VideoEncoder({
+        output: onEncodedChunk,
+        error: (error) => {
+          showHostError('Encoder error: ' + (error && error.message ? error.message : error));
+          stopStreaming(true);
+        },
+      });
+      try {
+        newEncoder.configure(picked.config);
+      } catch (error) {
+        stream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
+        hostPreview.srcObject = null;
+        starting = false;
+        updateHostUi();
+        showHostError('Encoder configuration failed: ' + (error && error.message ? error.message : error));
+        return;
+      }
+
+      encoder = newEncoder;
+      displayStream = stream;
+      displayTrack = track;
+      capturing = true;
+      starting = false;
+      encodingActive = true;
+      track.addEventListener('ended', onTrackEnded);
+
+      $('#host-output').textContent = width + '×' + height + ' @ ' + fps;
+      $('#host-codec').textContent = codecLabel(activeCodec);
+      $('#host-bitrate').textContent = (bitrate / 1000000).toFixed(1) + ' Mbps';
+      updateHostUi();
+      scheduleNextFrame();
+    }
+
+    function stopStreaming(notifyServer) {
+      const wasActive = capturing || starting || displayStream || encoder;
+      capturing = false;
+      starting = false;
+      encodingActive = false;
+      cancelPump();
+      if (encoder) {
+        try {
+          if (encoder.state !== 'closed') encoder.close();
+        } catch (_) {}
+        encoder = null;
+      }
+      if (displayTrack) {
+        try { displayTrack.removeEventListener('ended', onTrackEnded); } catch (_) {}
+        displayTrack = null;
+      }
+      if (displayStream) {
+        displayStream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
+        displayStream = null;
+      }
+      hostPreview.srcObject = null;
+      configMessage = null;
+      lastAvcc = null;
+      configNeedsSend = false;
+      needKeyframe = true;
+      for (const id of ['#host-output', '#host-codec', '#host-bitrate']) {
+        $(id).textContent = '—';
+      }
+      if (notifyServer && hostWsOpen && hostWs && hostWs.readyState === WebSocket.OPEN) {
+        try { hostWs.send(JSON.stringify({ type: 'stop' })); } catch (_) {}
+      }
+      if (wasActive) updateHostUi();
+    }
+
+    // Wire host UI events.
+    setViewerShareLink();
+    if (supportError) {
+      showHostError(supportError);
+    }
+    updateHostUi();
+    hostToggle.addEventListener('click', startStreaming);
+    hostStop.addEventListener('click', () => {
+      stopStreaming(true);
+      showHostError('');
+    });
+    hostShareLink.addEventListener('focus', () => hostShareLink.select());
+    window.addEventListener('online', () => {
+      if (!hostWsOpen) connectHost();
+    });
+    connectHost();
+  }
+
+  // =====================================================================
+  // Viewer
+  // =====================================================================
+  if (!isHost) {
+    document.title = 'MicroStream Viewer';
+    $('#viewer-view').hidden = false;
+
+    const canvas = $('#viewer-canvas');
+    const ctx = canvas.getContext('2d');
+    const overlay = $('#viewer-overlay');
+    const overlayMessage = $('#viewer-message');
+    const overlaySub = $('#viewer-sub');
+    const overlaySpinner = $('#viewer-spinner');
+    const livePill = $('#viewer-live-pill');
+    const liveText = $('#viewer-live-text');
+    const videoInfo = $('#viewer-video-info');
+    const viewerCountEl = $('#viewer-count');
+    const smallStatus = $('#viewer-status-small');
+    const fullscreenButton = $('#viewer-fullscreen');
+    const stage = $('#stage');
+
+    let viewerWs = null;
+    let viewerWsOpen = false;
+    let reconnectTimer = null;
+    let reconnectAttempt = 0;
+    let decoder = null;
+    let decoderGen = 0;
+    let decoderConfig = null;
+    let awaitingKeyframe = true;
+    let pendingFrame = null;
+    let rafId = 0;
+    let firstFrameRendered = false;
+    let lastStatus = null;
+    let framesRendered = 0;
+    let fpsWindowStart = performance.now();
+    let fpsEstimate = 0;
+
+    const viewerClientId = (() => {
+      const storageKey = 'microstream-viewer-client';
+      try {
+        let id = window.sessionStorage.getItem(storageKey);
+        if (!id) {
+          id = randomId();
+          window.sessionStorage.setItem(storageKey, id);
+        }
+        return id;
+      } catch (_) {
+        return randomId();
+      }
+    })();
+
+    function setViewerPill(text, live, connecting) {
+      liveText.textContent = text;
+      livePill.classList.toggle('live', !!live);
+      livePill.classList.toggle('connecting', !!connecting);
+    }
+
+    function showOverlay(title, sub, spinning) {
+      overlay.hidden = false;
+      overlayMessage.textContent = title;
+      overlaySub.textContent = sub || '';
+      overlaySpinner.hidden = spinning === false;
+    }
+
+    function hideOverlay() {
+      overlay.hidden = true;
+    }
+
+    function resetDecoder() {
+      decoderGen++;
+      awaitingKeyframe = true;
+      if (pendingFrame) {
+        try { pendingFrame.close(); } catch (_) {}
+        pendingFrame = null;
+      }
+      if (decoder) {
+        try { decoder.close(); } catch (_) {}
+        decoder = null;
+      }
+    }
+
+    function ensureDecoder() {
+      if (decoder && decoder.state === 'configured') return true;
+      if (!decoderConfig) return false;
+      const generation = ++decoderGen;
+      const config = decoderConfig;
+      let created;
+      created = new VideoDecoder({
+        output: (frame) => {
+          if (generation !== decoderGen) {
+            try { frame.close(); } catch (_) {}
+            return;
+          }
+          scheduleRender(frame);
+        },
+        error: (error) => {
+          if (generation !== decoderGen) return;
+          console.warn('MicroStream decode error:', error);
+          decoder = null;
+          awaitingKeyframe = true;
+          try { created.close(); } catch (_) {}
+          if (lastStatus && lastStatus.live) {
+            showOverlay('Recovering video…', 'Waiting for the next keyframe', true);
+          }
+        },
+      });
+      try {
+        created.configure({
+          codec: config.codec,
+          description: config.avcc,
+          optimizeForLatency: true,
+        });
+      } catch (error) {
+        console.warn('MicroStream decoder configure failed:', error);
+        decoder = null;
+        showOverlay('Unsupported video stream', (error && error.message) || 'Could not configure decoder.', false);
+        return false;
+      }
+      decoder = created;
+      return true;
+    }
+
+    function configureDecoder(config) {
+      decoderConfig = config;
+      if (canvas.width !== config.width || canvas.height !== config.height) {
+        canvas.width = config.width;
+        canvas.height = config.height;
+      }
+      videoInfo.textContent = config.width + '×' + config.height + ' @ ' + config.fps;
+      framesRendered = 0;
+      fpsWindowStart = performance.now();
+      resetDecoder();
+      if (lastStatus && lastStatus.live) {
+        showOverlay('Waiting for video…', '', true);
+      } else {
+        showOverlay('Waiting for host to start streaming…', '', true);
+      }
+    }
+
+    function decodeFrame(frame) {
+      if (!decoderConfig) return;
+      if (awaitingKeyframe && !frame.key) return;
+
+      if (decoder && decoder.decodeQueueSize > 30) {
+        resetDecoder();
+        if (lastStatus && lastStatus.live) {
+          showOverlay('Recovering video…', 'Waiting for the next keyframe', true);
+        }
+        if (!frame.key) return;
+      }
+      if (!ensureDecoder()) return;
+      if (awaitingKeyframe && !frame.key) return;
+
+      try {
+        decoder.decode(new EncodedVideoChunk({
+          type: frame.key ? 'key' : 'delta',
+          timestamp: frame.timestampUs,
+          data: frame.data,
+        }));
+        awaitingKeyframe = false;
+      } catch (error) {
+        console.warn('MicroStream decode submit failed:', error);
+        resetDecoder();
+      }
+    }
+
+    function updateFps() {
+      const now = performance.now();
+      const elapsed = now - fpsWindowStart;
+      if (elapsed >= 1000) {
+        fpsEstimate = Math.round((framesRendered * 1000) / elapsed);
+        framesRendered = 0;
+        fpsWindowStart = now;
+        if (firstFrameRendered && lastStatus && lastStatus.live) {
+          smallStatus.textContent = fpsEstimate + ' fps decoded';
+        }
+      }
+    }
+
+    function scheduleRender(frame) {
+      if (pendingFrame) {
+        try { pendingFrame.close(); } catch (_) {}
+      }
+      pendingFrame = frame;
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        const current = pendingFrame;
+        pendingFrame = null;
+        if (!current) return;
+        try {
+          ctx.drawImage(current, 0, 0, canvas.width, canvas.height);
+        } catch (_) {}
+        try { current.close(); } catch (_) {}
+        firstFrameRendered = true;
+        framesRendered++;
+        if (lastStatus && lastStatus.live) hideOverlay();
+        updateFps();
+        if (fpsEstimate > 0) smallStatus.textContent = fpsEstimate + ' fps decoded';
+      });
+    }
+
+    function handleViewerBinary(buffer) {
+      if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 1) return;
+      const type = new DataView(buffer).getUint8(0);
+      if (type === MSG_CONFIG) {
+        const config = parseConfigMessage(buffer);
+        if (config) configureDecoder(config);
+      } else if (type === MSG_FRAME) {
+        const frame = parseFrameMessage(buffer);
+        if (frame) decodeFrame(frame);
+      }
+    }
+
+    function handleViewerText(text) {
+      let message;
+      try {
+        message = JSON.parse(text);
+      } catch (_) {
+        return;
+      }
+      if (message.type !== 'status') return;
+      lastStatus = message;
+      viewerCountEl.textContent = String(Number(message.viewer_count) || 0);
+      if (message.live) {
+        setViewerPill('Live', true, false);
+        videoInfo.textContent = message.width + '×' + message.height + ' @ ' + message.fps;
+        if (!firstFrameRendered) {
+          showOverlay('Waiting for video…', '', true);
+        } else {
+          hideOverlay();
+        }
+      } else {
+        firstFrameRendered = false;
+        fpsEstimate = 0;
+        smallStatus.textContent = '';
+        setViewerPill(message.host_connected ? 'Standby' : 'Offline', false, false);
+        videoInfo.textContent = '';
+        const title = message.host_connected
+          ? 'Waiting for host to start streaming…'
+          : 'Waiting for host…';
+        showOverlay(title, 'The stream will start automatically.', true);
+      }
+    }
+
+    function scheduleReconnect() {
+      if (reconnectTimer) return;
+      const delay = Math.min(4000, 400 * Math.pow(2, reconnectAttempt)) + Math.random() * 250;
+      reconnectAttempt++;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connectViewer(false);
+      }, delay);
+    }
+
+    function connectViewer(immediate) {
+      if (!wsBase) {
+        showOverlay('Missing server URL', 'Open this page with ?server=<server-url>.', false);
+        setViewerPill('Offline', false, false);
+        return;
+      }
+      if (!('VideoDecoder' in window)) {
+        const sub = window.isSecureContext
+          ? 'WebCodecs VideoDecoder is required (use a recent Chrome, Edge, Safari, or Firefox).'
+          : 'WebCodecs requires HTTPS or localhost.';
+        showOverlay('This browser cannot play the stream', sub, false);
+        setViewerPill('Unsupported', false, false);
+        return;
+      }
+      if (immediate) {
+        reconnectAttempt = 0;
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+      }
+      if (viewerWs && (viewerWs.readyState === WebSocket.OPEN || viewerWs.readyState === WebSocket.CONNECTING)) {
+        if (!immediate) return;
+      }
+
+      let ws;
+      try {
+        ws = new WebSocket(wsUrl('client=' + encodeURIComponent(viewerClientId)));
+      } catch (_) {
+        scheduleReconnect();
+        return;
+      }
+      ws.binaryType = 'arraybuffer';
+      viewerWs = ws;
+      showOverlay('Connecting…', '', true);
+      setViewerPill('Connecting', false, true);
+
+      ws.onopen = () => {
+        if (viewerWs !== ws) return;
+        viewerWsOpen = true;
+        reconnectAttempt = 0;
+        firstFrameRendered = false;
+        setViewerPill('Connecting', false, true);
+        showOverlay('Connected', 'Waiting for stream…', true);
+      };
+
+      ws.onmessage = (event) => {
+        if (viewerWs !== ws) return;
+        if (typeof event.data === 'string') {
+          handleViewerText(event.data);
+          return;
+        }
+        if (event.data instanceof ArrayBuffer) {
+          handleViewerBinary(event.data);
+        } else if (event.data instanceof Blob) {
+          event.data.arrayBuffer().then((buffer) => {
+            if (viewerWs === ws) handleViewerBinary(buffer);
+          }).catch(() => {});
+        }
+      };
+
+      ws.onclose = () => {
+        if (viewerWs !== ws) return;
+        viewerWs = null;
+        viewerWsOpen = false;
+        resetDecoder();
+        firstFrameRendered = false;
+        setViewerPill('Reconnecting', false, true);
+        showOverlay('Connection lost', 'Reconnecting…', true);
+        scheduleReconnect();
+      };
+      ws.onerror = () => {};
+    }
+
+    if (document.fullscreenEnabled && typeof stage.requestFullscreen === 'function') {
+      fullscreenButton.hidden = false;
+      fullscreenButton.addEventListener('click', () => {
+        if (document.fullscreenElement) {
+          document.exitFullscreen().catch(() => {});
+        } else {
+          stage.requestFullscreen().catch(() => {});
+        }
+      });
+      stage.addEventListener('dblclick', () => {
+        if (document.fullscreenElement) {
+          document.exitFullscreen().catch(() => {});
+        } else {
+          stage.requestFullscreen().catch(() => {});
+        }
+      });
+    }
+
+    window.addEventListener('online', () => {
+      if (!viewerWsOpen) connectViewer(true);
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && !viewerWsOpen) connectViewer(true);
+    });
+
+    connectViewer(false);
+  }
+})();
+</script>
+</body>
+</html>
