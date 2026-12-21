@@ -26,7 +26,10 @@ Minimal browser-centric streaming system for small groups.
   dependencies.
 * **Host encoding** uses WebCodecs `VideoEncoder` (H.264, AVCC format, realtime
   latency mode, 1s keyframe interval). Settings for frame rate (30/60), max
-  output width, and bitrate/quality are in the host page. Frames are read from
+  output width, and bitrate/quality are in the host page and can be changed
+  while live without stopping and restarting: the host reconfigures its
+  encoder, emits a fresh config and keyframe, and viewers switch automatically.
+  Frames are read from
   the capture track with `MediaStreamTrackProcessor`, so streaming keeps running
   when the host tab is switched to the background (hidden tabs pause
   `requestAnimationFrame`/video-frame callbacks). Browsers without
@@ -46,6 +49,13 @@ Minimal browser-centric streaming system for small groups.
 
 ```bash
 cargo run --release
+```
+
+Use `--token <token>` to choose a fixed host token; a random token is generated
+only when the flag is omitted:
+
+```bash
+cargo run --release -- --token my-secret-token
 ```
 
 The server prints the host token, host URL, and viewer URL:

@@ -316,7 +316,7 @@
       </label>
     </section>
 
-    <p class="hint">Starting asks the browser to pick a window, tab, or entire screen. Settings are locked while live; stop streaming to change source or settings.</p>
+    <p class="hint">Starting asks the browser to pick a window, tab, or entire screen. Frame rate, quality, and resolution apply live while streaming; stop streaming to change the source.</p>
 
     <section class="actions">
       <button id="host-toggle" class="btn primary">Start streaming</button>
@@ -485,9 +485,17 @@
     let frameCounter = 0;
     let keyIntervalFrames = 60;
     let lastTimestampUs = -1;
+    let lastAcceptedSourceTimestampUs = -1;
+    let nextFrameDueUs = -1;
+    let sourceW = 0;
+    let sourceH = 0;
     let targetW = 0;
     let targetH = 0;
     let targetFps = 60;
+    let targetBitrate = 0;
+    let encoderGen = 0;
+    let settingsApplySeq = 0;
+    let activeControlValues = { fps: '60', maxWidth: '1920', bitrate: '0' };
     let pumpHandle = null;
     let activeCodec = '';
     let previousViewerCount = 0;
@@ -536,7 +544,7 @@
       hostToggle.disabled = starting || !!supportError;
       hostStop.disabled = starting;
       for (const control of settingsControls) {
-        control.disabled = capturing || starting;
+        control.disabled = starting;
       }
       $('#preview-empty').hidden = capturing || starting;
     }
@@ -681,6 +689,32 @@
       return Math.max(1000000, Math.min(20000000, Math.round(width * height * fps * 0.07)));
     }
 
+    function computeOutputSize(sourceWidth, sourceHeight, maxWidth) {
+      let width = sourceWidth;
+      let height = sourceHeight;
+      if (maxWidth > 0 && width > maxWidth) {
+        height = Math.round(height * (maxWidth / width));
+        width = maxWidth;
+      }
+      width = Math.max(2, width - (width % 2));
+      height = Math.max(2, height - (height % 2));
+      return { width, height };
+    }
+
+    function currentControlValues() {
+      return {
+        fps: $('#host-fps').value,
+        maxWidth: $('#host-maxwidth').value,
+        bitrate: $('#host-bitrate-select').value,
+      };
+    }
+
+    function restoreControlValues() {
+      $('#host-fps').value = activeControlValues.fps;
+      $('#host-maxwidth').value = activeControlValues.maxWidth;
+      $('#host-bitrate-select').value = activeControlValues.bitrate;
+    }
+
     function hostSend(data) {
       if (!hostWsOpen || !hostWs || hostWs.readyState !== WebSocket.OPEN) return false;
       try {
@@ -691,8 +725,8 @@
       }
     }
 
-    function onEncodedChunk(chunk, metadata) {
-      if (!capturing) return;
+    function onEncodedChunk(chunk, metadata, generation) {
+      if (generation !== encoderGen || !capturing) return;
       const decoderConfig = metadata && metadata.decoderConfig;
       if (decoderConfig && decoderConfig.description) {
         const description = decoderConfig.description;
@@ -730,6 +764,49 @@
       hostSend(out);
     }
 
+    function createConfiguredEncoder(config, generation) {
+      let newEncoder;
+      try {
+        newEncoder = new VideoEncoder({
+          output: (chunk, metadata) => onEncodedChunk(chunk, metadata, generation),
+          error: (error) => {
+            if (generation !== encoderGen) return;
+            showHostError('Encoder error: ' + (error && error.message ? error.message : error));
+            stopStreaming(true);
+          },
+        });
+        newEncoder.configure(config);
+        return newEncoder;
+      } catch (error) {
+        try { if (newEncoder && newEncoder.state !== 'closed') newEncoder.close(); } catch (_) {}
+        throw error;
+      }
+    }
+
+    function normalizeSourceTimestampUs(value) {
+      return Number.isFinite(value) && value >= 0 ? value : performance.now() * 1000;
+    }
+
+    function shouldAcceptSourceTimestamp(rawTimestampUs) {
+      if (!(targetFps > 0)) return true;
+      const intervalUs = 1000000 / targetFps;
+      const toleranceUs = Math.min(2000, intervalUs * 0.1);
+      if (nextFrameDueUs < 0 || rawTimestampUs < lastAcceptedSourceTimestampUs) {
+        nextFrameDueUs = rawTimestampUs + intervalUs;
+        lastAcceptedSourceTimestampUs = rawTimestampUs;
+        return true;
+      }
+      if (rawTimestampUs + toleranceUs < nextFrameDueUs) return false;
+      lastAcceptedSourceTimestampUs = rawTimestampUs;
+      nextFrameDueUs += intervalUs;
+      if (nextFrameDueUs <= rawTimestampUs) {
+        // Source is slower than the target rate; do not accumulate debt and
+        // burst frames when it catches up.
+        nextFrameDueUs = rawTimestampUs + intervalUs;
+      }
+      return true;
+    }
+
     function nextTimestampUs(sourceTimestampUs) {
       let timestampUs = Number.isFinite(sourceTimestampUs) && sourceTimestampUs >= 0
         ? Math.round(sourceTimestampUs)
@@ -756,13 +833,14 @@
       if (encoder.encodeQueueSize > 3) return; // drop frame rather than build latency
       if (hostPreview.readyState < 2 || !hostPreview.videoWidth) return;
 
-      let sourceTimestampUs;
+      let rawTimestampUs;
       if (metadata && typeof metadata.mediaTime === 'number' && Number.isFinite(metadata.mediaTime)) {
-        sourceTimestampUs = metadata.mediaTime * 1000000;
+        rawTimestampUs = metadata.mediaTime * 1000000;
       } else {
-        sourceTimestampUs = performance.now() * 1000;
+        rawTimestampUs = performance.now() * 1000;
       }
-      const timestampUs = nextTimestampUs(sourceTimestampUs);
+      if (!shouldAcceptSourceTimestamp(normalizeSourceTimestampUs(rawTimestampUs))) return;
+      const timestampUs = nextTimestampUs(rawTimestampUs);
 
       let frame;
       try {
@@ -785,7 +863,9 @@
     function encodeTrackFrame(sourceFrame) {
       if (!encodingActive || !encoder || encoder.state !== 'configured') return;
       if (encoder.encodeQueueSize > 3) return;
-      const timestampUs = nextTimestampUs(sourceFrame.timestamp);
+      const rawTimestampUs = normalizeSourceTimestampUs(sourceFrame.timestamp);
+      if (!shouldAcceptSourceTimestamp(rawTimestampUs)) return;
+      const timestampUs = nextTimestampUs(rawTimestampUs);
 
       let frame;
       try {
@@ -930,11 +1010,9 @@
 
       const fps = Number($('#host-fps').value) || 60;
       const maxWidth = Number($('#host-maxwidth').value) || 0;
-      const videoConstraints = { frameRate: { ideal: fps, max: fps } };
-      if (maxWidth > 0) {
-        videoConstraints.width = { max: maxWidth };
-        videoConstraints.height = { max: maxWidth };
-      }
+      // Capture at native resolution and up to 60 fps so frame rate,
+      // resolution, and bitrate can be changed without restarting capture.
+      const videoConstraints = { frameRate: { ideal: 60, max: 60 } };
 
       let stream;
       try {
@@ -966,17 +1044,14 @@
       await waitForVideoDimensions();
 
       const settings = track.getSettings ? track.getSettings() : {};
-      const sourceWidth = Number(settings.width) || hostPreview.videoWidth || 1280;
-      const sourceHeight = Number(settings.height) || hostPreview.videoHeight || 720;
+      const sourceWidth = Number(hostPreview.videoWidth) || Number(settings.width) || 1280;
+      const sourceHeight = Number(hostPreview.videoHeight) || Number(settings.height) || 720;
+      sourceW = sourceWidth;
+      sourceH = sourceHeight;
 
-      let width = sourceWidth;
-      let height = sourceHeight;
-      if (maxWidth > 0 && width > maxWidth) {
-        height = Math.round(height * (maxWidth / width));
-        width = maxWidth;
-      }
-      width = Math.max(2, width - (width % 2));
-      height = Math.max(2, height - (height % 2));
+      const size = computeOutputSize(sourceWidth, sourceHeight, maxWidth);
+      const width = size.width;
+      const height = size.height;
 
       const bitrate = chooseBitrate(width, height, fps);
       const picked = await pickEncoderConfig(width, height, fps, bitrate);
@@ -992,6 +1067,7 @@
       targetW = width;
       targetH = height;
       targetFps = fps;
+      targetBitrate = bitrate;
       scaleCanvas.width = width;
       scaleCanvas.height = height;
       configMessage = null;
@@ -1002,17 +1078,15 @@
       frameCounter = 0;
       keyIntervalFrames = Math.max(1, Math.round(fps));
       lastTimestampUs = -1;
+      lastAcceptedSourceTimestampUs = -1;
+      nextFrameDueUs = -1;
       activeCodec = picked.codec;
+      activeControlValues = currentControlValues();
 
-      const newEncoder = new VideoEncoder({
-        output: onEncodedChunk,
-        error: (error) => {
-          showHostError('Encoder error: ' + (error && error.message ? error.message : error));
-          stopStreaming(true);
-        },
-      });
+      const encoderGeneration = ++encoderGen;
+      let newEncoder;
       try {
-        newEncoder.configure(picked.config);
+        newEncoder = createConfiguredEncoder(picked.config, encoderGeneration);
       } catch (error) {
         stream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
         hostPreview.srcObject = null;
@@ -1037,11 +1111,79 @@
       startPump(track);
     }
 
+    async function applyStreamSettings() {
+      if (!capturing || starting || !encoder || !displayStream) return;
+      const seq = ++settingsApplySeq;
+      const fps = Number($('#host-fps').value) || 60;
+      const maxWidth = Number($('#host-maxwidth').value) || 0;
+      const selection = currentControlValues();
+      const sourceWidth = Number(hostPreview.videoWidth) || sourceW || 1280;
+      const sourceHeight = Number(hostPreview.videoHeight) || sourceH || 720;
+      const size = computeOutputSize(sourceWidth, sourceHeight, maxWidth);
+      const width = size.width;
+      const height = size.height;
+      const bitrate = chooseBitrate(width, height, fps);
+
+      if (width === targetW && height === targetH && fps === targetFps && bitrate === targetBitrate) {
+        activeControlValues = selection;
+        return;
+      }
+
+      const picked = await pickEncoderConfig(width, height, fps, bitrate);
+      if (seq !== settingsApplySeq || !capturing || starting || !encoder) return;
+      if (!picked) {
+        restoreControlValues();
+        showHostError('That stream configuration is not supported in this browser. Keeping the current settings.');
+        return;
+      }
+
+      const nextGeneration = encoderGen + 1;
+      let newEncoder;
+      try {
+        newEncoder = createConfiguredEncoder(picked.config, nextGeneration);
+      } catch (error) {
+        restoreControlValues();
+        showHostError('Encoder configuration failed: ' + (error && error.message ? error.message : error));
+        return;
+      }
+
+      const oldEncoder = encoder;
+      encoderGen = nextGeneration;
+      encoder = newEncoder;
+      targetW = width;
+      targetH = height;
+      targetFps = fps;
+      targetBitrate = bitrate;
+      keyIntervalFrames = Math.max(1, Math.round(fps));
+      frameCounter = 0;
+      needKeyframe = true;
+      lastAcceptedSourceTimestampUs = -1;
+      nextFrameDueUs = -1;
+      configMessage = null;
+      lastAvcc = null;
+      configNeedsSend = false;
+      missingConfigWarned = false;
+      activeCodec = picked.codec;
+      activeControlValues = selection;
+      scaleCanvas.width = width;
+      scaleCanvas.height = height;
+
+      $('#host-output').textContent = width + '×' + height + ' @ ' + fps;
+      $('#host-codec').textContent = codecLabel(activeCodec);
+      $('#host-bitrate').textContent = (bitrate / 1000000).toFixed(1) + ' Mbps';
+      showHostError('');
+      try {
+        if (oldEncoder && oldEncoder.state !== 'closed') oldEncoder.close();
+      } catch (_) {}
+    }
+
     function stopStreaming(notifyServer) {
       const wasActive = capturing || starting || displayStream || encoder;
       capturing = false;
       starting = false;
       encodingActive = false;
+      settingsApplySeq++;
+      encoderGen++;
       cancelPump();
       if (encoder) {
         try {
@@ -1062,6 +1204,8 @@
       lastAvcc = null;
       configNeedsSend = false;
       needKeyframe = true;
+      lastAcceptedSourceTimestampUs = -1;
+      nextFrameDueUs = -1;
       for (const id of ['#host-output', '#host-codec', '#host-bitrate']) {
         $(id).textContent = '—';
       }
@@ -1082,6 +1226,11 @@
       stopStreaming(true);
       showHostError('');
     });
+    for (const control of settingsControls) {
+      control.addEventListener('change', () => {
+        if (capturing && !starting) applyStreamSettings();
+      });
+    }
     hostShareLink.addEventListener('focus', () => hostShareLink.select());
     window.addEventListener('online', () => {
       if (!hostWsOpen) connectHost();
@@ -1213,18 +1362,18 @@
 
     function configureDecoder(config) {
       decoderConfig = config;
-      if (canvas.width !== config.width || canvas.height !== config.height) {
-        canvas.width = config.width;
-        canvas.height = config.height;
-      }
       videoInfo.textContent = config.width + '×' + config.height + ' @ ' + config.fps;
       framesRendered = 0;
       fpsWindowStart = performance.now();
       resetDecoder();
-      if (lastStatus && lastStatus.live) {
-        showOverlay('Waiting for video…', '', true);
-      } else {
-        showOverlay('Waiting for host to start streaming…', '', true);
+      // When already displaying a frame, keep showing it until the first
+      // frame from the new configuration arrives (seamless live switch).
+      if (!firstFrameRendered) {
+        if (lastStatus && lastStatus.live) {
+          showOverlay('Waiting for video…', '', true);
+        } else {
+          showOverlay('Waiting for host to start streaming…', '', true);
+        }
       }
     }
 
@@ -1279,6 +1428,10 @@
         const current = pendingFrame;
         pendingFrame = null;
         if (!current) return;
+        if (decoderConfig && (canvas.width !== decoderConfig.width || canvas.height !== decoderConfig.height)) {
+          canvas.width = decoderConfig.width;
+          canvas.height = decoderConfig.height;
+        }
         try {
           ctx.drawImage(current, 0, 0, canvas.width, canvas.height);
         } catch (_) {}
