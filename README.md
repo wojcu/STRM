@@ -109,6 +109,21 @@ Without a `token` query parameter the page is always a viewer. If `server` is
 omitted and the page was served by STRM itself, the page's own origin is
 used.
 
+### GitHub Pages
+
+`web/` is deployed by `.github/workflows/pages.yml` using GitHub Actions. Enable
+it once in the repository under **Settings → Pages → Build and deployment** and
+set **Source** to **GitHub Actions**. After the workflow succeeds, the page is
+served at `https://wojcu.github.io/STRM/`.
+
+Open it with the server URL (and host token for the host):
+
+* Viewer: `https://wojcu.github.io/STRM/?server=https://stream-server:8080`
+* Host: `https://wojcu.github.io/STRM/?server=https://stream-server:8080&token=<host-token>`
+
+GitHub Pages serves over HTTPS, so the stream server must also be reachable over
+HTTPS/WSS (`--tls-cert` / `--tls-key` or a reverse proxy).
+
 ## Protocol
 
 WebSocket endpoint: `/ws`
