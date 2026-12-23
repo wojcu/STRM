@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MicroStream</title>
+<title>STRM</title>
 <style>
   :root {
     color-scheme: dark;
@@ -271,7 +271,7 @@
   <main class="host-card">
     <header class="brand">
       <div>
-        <h1>MicroStream <span class="role-pill">Host</span></h1>
+        <h1>STRM <span class="role-pill">Host</span></h1>
         <p class="muted">Share a window, tab, or your whole desktop with viewers.</p>
       </div>
       <div id="host-badge" class="host-status"><span class="dot"></span><span id="host-state-text">Idle</span></div>
@@ -449,7 +449,7 @@
   // Host
   // =====================================================================
   if (isHost) {
-    document.title = 'MicroStream Host';
+    document.title = 'STRM Host';
     $('#host-view').hidden = false;
 
     const hostPreview = $('#host-preview');
@@ -1242,7 +1242,7 @@
   // Viewer
   // =====================================================================
   if (!isHost) {
-    document.title = 'MicroStream Viewer';
+    document.title = 'STRM Viewer';
     $('#viewer-view').hidden = false;
 
     const canvas = $('#viewer-canvas');
@@ -1276,7 +1276,7 @@
     let fpsEstimate = 0;
 
     const viewerClientId = (() => {
-      const storageKey = 'microstream-viewer-client';
+      const storageKey = 'strm-viewer-client';
       try {
         let id = window.sessionStorage.getItem(storageKey);
         if (!id) {
@@ -1335,7 +1335,7 @@
         },
         error: (error) => {
           if (generation !== decoderGen) return;
-          console.warn('MicroStream decode error:', error);
+          console.warn('STRM decode error:', error);
           decoder = null;
           awaitingKeyframe = true;
           try { created.close(); } catch (_) {}
@@ -1351,7 +1351,7 @@
           optimizeForLatency: true,
         });
       } catch (error) {
-        console.warn('MicroStream decoder configure failed:', error);
+        console.warn('STRM decoder configure failed:', error);
         decoder = null;
         showOverlay('Unsupported video stream', (error && error.message) || 'Could not configure decoder.', false);
         return false;
@@ -1399,7 +1399,7 @@
         }));
         awaitingKeyframe = false;
       } catch (error) {
-        console.warn('MicroStream decode submit failed:', error);
+        console.warn('STRM decode submit failed:', error);
         resetDecoder();
       }
     }

@@ -1,5 +1,5 @@
 [package]
-name = "microstream"
+name = "strm"
 version = "0.1.0"
 edition = "2021"
 description = "Minimal browser-based live streaming server for one publisher and a few viewers"

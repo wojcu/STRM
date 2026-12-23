@@ -31,7 +31,7 @@ pub struct AppState {
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "microstream",
+    name = "strm",
     version,
     about = "Minimal browser-based live streaming server for one host and a few viewers"
 )]
@@ -332,7 +332,7 @@ async fn main() {
 
     let public_url = resolve_public_url(&cli, scheme, addr);
     let encoded_server = percent_encode(&public_url);
-    println!("MicroStream listening on {scheme}://{addr}");
+    println!("STRM listening on {scheme}://{addr}");
     println!("Host token: {}", state.host_token);
     println!(
         "Host URL: {public_url}/?server={encoded_server}&token={}",
@@ -492,7 +492,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(http.0 .0, 200);
-        assert!(http.0 .1.contains("MicroStream"));
+        assert!(http.0 .1.contains("STRM"));
         assert_eq!(http.1 .0, 200);
         assert!(http.1 .1.contains("\"host_connected\":false"));
         assert!(http.1 .1.contains("\"viewer_count\":0"));

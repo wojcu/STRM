@@ -1,4 +1,4 @@
-# MicroStream
+# STRM
 
 Minimal browser-centric streaming system for small groups.
 
@@ -61,7 +61,7 @@ cargo run --release -- --token my-secret-token
 The server prints the host token, host URL, and viewer URL:
 
 ```text
-MicroStream listening on http://0.0.0.0:8080
+STRM listening on http://0.0.0.0:8080
 Host token: <random token>
 Host URL: http://localhost:8080/?server=http%3A%2F%2Flocalhost%3A8080&token=<token>
 Viewer URL: http://localhost:8080/?server=http%3A%2F%2Flocalhost%3A8080
@@ -106,7 +106,7 @@ Upload only `web/index.html`. Open it as:
 * Host: `https://your-host/page.html?server=https://stream-server:8080&token=<host-token>`
 
 Without a `token` query parameter the page is always a viewer. If `server` is
-omitted and the page was served by MicroStream itself, the page's own origin is
+omitted and the page was served by STRM itself, the page's own origin is
 used.
 
 ## Protocol
