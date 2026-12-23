@@ -56,10 +56,15 @@ struct Cli {
     #[arg(long, value_name = "FILE", requires = "tls_cert")]
     tls_key: Option<PathBuf>,
 
-    /// Base URL printed in host/viewer links (useful with a reverse proxy or
-    /// externally hosted page)
+    /// Public base URL of the STRM server printed in host/viewer links
+    /// (useful behind a reverse proxy or Tailscale Funnel)
     #[arg(long)]
     public_url: Option<String>,
+
+    /// Public base URL of the static page printed in host/viewer links
+    /// (defaults to --public-url)
+    #[arg(long)]
+    page_url: Option<String>,
 }
 
 impl AppState {
@@ -250,7 +255,7 @@ fn percent_encode(input: &str) -> String {
 
 fn resolve_public_url(cli: &Cli, scheme: &str, bound: SocketAddr) -> String {
     if let Some(url) = &cli.public_url {
-        return url.trim_end_matches('/').to_string();
+        return url.trim().trim_end_matches('/').to_string();
     }
     let host = if bound.ip().is_unspecified() {
         "localhost".to_string()
@@ -261,6 +266,13 @@ fn resolve_public_url(cli: &Cli, scheme: &str, bound: SocketAddr) -> String {
         format!("https://{host}:{}", bound.port())
     } else {
         format!("http://{host}:{}", bound.port())
+    }
+}
+
+fn resolve_page_url(cli: &Cli, public_url: &str) -> String {
+    match cli.page_url.as_deref().map(str::trim) {
+        Some(url) if !url.is_empty() => url.trim_end_matches('/').to_string(),
+        _ => public_url.to_string(),
     }
 }
 
@@ -331,16 +343,17 @@ async fn main() {
     let app = build_router(state.clone());
 
     let public_url = resolve_public_url(&cli, scheme, addr);
+    let page_url = resolve_page_url(&cli, &public_url);
     let encoded_server = percent_encode(&public_url);
     println!("STRM listening on {scheme}://{addr}");
     println!("Host token: {}", state.host_token);
     println!(
-        "Host URL: {public_url}/?server={encoded_server}&token={}",
+        "Host URL: {page_url}/?server={encoded_server}&token={}",
         state.host_token
     );
-    println!("Viewer URL: {public_url}/?server={encoded_server}");
+    println!("Viewer URL: {page_url}/?server={encoded_server}");
     println!(
-        "Static page: {public_url}/ (can be hosted externally; pass ?server=<server-url>&token=<host-token>)"
+        "Static page: {page_url}/ (can be hosted externally; pass ?server=<server-url>&token=<host-token>)"
     );
 
     let handle = axum_server::Handle::new();

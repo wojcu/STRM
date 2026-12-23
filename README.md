@@ -84,7 +84,8 @@ CLI options:
 --token <TOKEN>       Fixed host token instead of a random one
 --tls-cert <FILE>     PEM certificate chain; enables HTTPS and WSS
 --tls-key <FILE>      PEM private key (required with --tls-cert)
---public-url <URL>    Base URL used in the printed host/viewer links
+--public-url <URL>    Public base URL of the STRM server used in printed links
+--page-url <URL>      Public base URL of the static page (default --public-url)
 ```
 
 ### Browser requirements
@@ -127,6 +128,37 @@ Open it with the server URL (and host token for the host):
 
 GitHub Pages serves over HTTPS, so the stream server must also be reachable over
 HTTPS/WSS (`--tls-cert` / `--tls-key` or a reverse proxy).
+
+### Tailscale Funnel
+
+Tailscale Funnel can terminate HTTPS/WSS and proxy to the local server. This
+needs no `--tls-cert`/`--tls-key` in STRM; Funnel handles TLS and forwards to
+`http://127.0.0.1:8080`.
+
+Use `--public-url` for the externally reachable server URL and `--page-url` for
+the GitHub Pages copy:
+
+```bash
+cargo run --release -- \
+  --public-url https://<machine>.<tailnet>.ts.net \
+  --page-url https://wojcu.github.io/STRM/ \
+  --token token
+
+tailscale funnel 8080
+```
+
+The printed host/viewer links then point at the GitHub Pages page with
+`?server=https%3A%2F%2F<machine>.<tailnet>.ts.net`, and the browser connects to
+`wss://<machine>.<tailnet>.ts.net/ws`. `--public-url` must be the server URL, not
+the GitHub Pages page URL.
+
+Verify Funnel is ready before opening the page:
+
+```bash
+tailscale funnel status
+tailscale status   # should not report "Fetching TLS certificate via ACME"
+curl https://<machine>.<tailnet>.ts.net/api/status
+```
 
 ## Protocol
 
