@@ -2,6 +2,9 @@
 
 Minimal browser-centric streaming system for small groups.
 
+The static host/viewer page is available at
+[wojcu.github.io/STRM](https://wojcu.github.io/STRM/).
+
 ## Main project goals
 
 * Single server written in Rust that handles one local stream input and multiple (but very limited in number) viewers
@@ -43,7 +46,8 @@ Minimal browser-centric streaming system for small groups.
   and recover from the cached GOP/keyframe.
 * The host and viewer UI is a single self-contained page: `web/index.html`. The
   server serves it at `/` (embedded in the binary), and the same file can be hosted
-  anywhere else statically.
+  anywhere else statically, including the GitHub Pages copy at
+  [wojcu.github.io/STRM](https://wojcu.github.io/STRM/).
 
 ## Running
 
@@ -113,8 +117,8 @@ used.
 
 `web/` is deployed by `.github/workflows/pages.yml` using GitHub Actions. Enable
 it once in the repository under **Settings → Pages → Build and deployment** and
-set **Source** to **GitHub Actions**. After the workflow succeeds, the page is
-served at `https://wojcu.github.io/STRM/`.
+set **Source** to **GitHub Actions**. The deployed static page is available at
+[wojcu.github.io/STRM](https://wojcu.github.io/STRM/).
 
 Open it with the server URL (and host token for the host):
 
@@ -151,3 +155,7 @@ cargo test
 
 Tests cover protocol parsing, hub fan-out/GOP replay/viewer counts/reconnect
 replacement, host auth, HTTP status/page, and WebSocket relay end-to-end.
+
+## AI disclaimer
+
+This project was created using AI and the OMP harness (https://omp.sh/).
