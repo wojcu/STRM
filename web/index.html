@@ -631,6 +631,7 @@
     let targetBitrate = 0;
     let encoderGen = 0;
     let settingsApplySeq = 0;
+    let sourceResizeTimer = null;
     let activeControlValues = { fps: '60', maxWidth: '1920', bitrate: '0' };
     let pumpHandle = null;
     let activeCodec = '';
@@ -1419,8 +1420,9 @@
 
     function encodeCurrentFrame(metadata) {
       if (!encodingActive || !encoder || encoder.state !== 'configured') return;
-      if (encoder.encodeQueueSize > 3) return; // drop frame rather than build latency
       if (hostPreview.readyState < 2 || !hostPreview.videoWidth) return;
+      noteSourceSize(hostPreview.videoWidth, hostPreview.videoHeight);
+      if (encoder.encodeQueueSize > 3) return; // drop frame rather than build latency
 
       const captureTsUs = metadata && typeof metadata.mediaTime === 'number' && Number.isFinite(metadata.mediaTime)
         ? metadata.mediaTime * 1000000
@@ -1449,6 +1451,9 @@
 
     function encodeTrackFrame(sourceFrame) {
       if (!encodingActive || !encoder || encoder.state !== 'configured') return;
+      const frameWidth = Number(sourceFrame.displayWidth) || Number(sourceFrame.codedWidth) || 0;
+      const frameHeight = Number(sourceFrame.displayHeight) || Number(sourceFrame.codedHeight) || 0;
+      if (frameWidth > 0 && frameHeight > 0) noteSourceSize(frameWidth, frameHeight);
       if (encoder.encodeQueueSize > 3) return;
       // Rate-limit on the frame's capture timestamp, but stamp encoded output
       // on the shared performance.now clock used by audio.
@@ -1461,7 +1466,7 @@
 
       let frame;
       try {
-        if (sourceFrame.displayWidth === targetW && sourceFrame.displayHeight === targetH) {
+        if (frameWidth === targetW && frameHeight === targetH) {
           frame = sourceFrame.timestamp === timestampUs
             ? sourceFrame
             : new VideoFrame(sourceFrame, { timestamp: timestampUs });
@@ -1733,14 +1738,28 @@
       startPump(track);
     }
 
+    function noteSourceSize(width, height) {
+      const nextW = Math.round(Number(width) || 0);
+      const nextH = Math.round(Number(height) || 0);
+      if (!capturing || starting || nextW <= 0 || nextH <= 0) return;
+      if (nextW === sourceW && nextH === sourceH) return;
+      sourceW = nextW;
+      sourceH = nextH;
+      if (sourceResizeTimer) clearTimeout(sourceResizeTimer);
+      sourceResizeTimer = setTimeout(() => {
+        sourceResizeTimer = null;
+        if (capturing && !starting) applyStreamSettings();
+      }, 80);
+    }
+
     async function applyStreamSettings() {
       if (!capturing || starting || !encoder || !displayStream) return;
       const seq = ++settingsApplySeq;
       const fps = Number($('#host-fps').value) || 60;
       const maxWidth = Number($('#host-maxwidth').value) || 0;
       const selection = currentControlValues();
-      const sourceWidth = Number(hostPreview.videoWidth) || sourceW || 1280;
-      const sourceHeight = Number(hostPreview.videoHeight) || sourceH || 720;
+      const sourceWidth = sourceW || Number(hostPreview.videoWidth) || 1280;
+      const sourceHeight = sourceH || Number(hostPreview.videoHeight) || 720;
       const size = computeOutputSize(sourceWidth, sourceHeight, maxWidth);
       const width = size.width;
       const height = size.height;
@@ -1810,6 +1829,10 @@
       encodingActive = false;
       settingsApplySeq++;
       encoderGen++;
+      if (sourceResizeTimer) {
+        clearTimeout(sourceResizeTimer);
+        sourceResizeTimer = null;
+      }
       stopAdaptiveBitrateMonitor();
       activeEncoderConfig = null;
       effectiveBitrate = 0;
@@ -1864,6 +1887,11 @@
         if (capturing && !starting) applyStreamSettings();
       });
     }
+    hostPreview.addEventListener('resize', () => {
+      if (hostPreview.videoWidth > 0 && hostPreview.videoHeight > 0) {
+        noteSourceSize(hostPreview.videoWidth, hostPreview.videoHeight);
+      }
+    });
     hostShareLink.addEventListener('focus', () => hostShareLink.select());
     window.addEventListener('online', () => {
       if (!hostWsOpen) connectHost();

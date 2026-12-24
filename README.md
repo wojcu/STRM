@@ -33,7 +33,9 @@ The static host/viewer page is available at
   output width, and bitrate/quality are in the host page and can be changed
   while live without stopping and restarting: the host reconfigures its
   encoder, emits a fresh config and keyframe, and viewers switch automatically.
-  Frames are read from
+  If the captured source changes dimensions (for example when a shared browser
+  tab shows the sharing bar), the host automatically reconfigures to the new
+  size instead of stretching frames. Frames are read from
   the capture track with `MediaStreamTrackProcessor`, so streaming keeps running
   when the host tab is switched to the background (hidden tabs pause
   `requestAnimationFrame`/video-frame callbacks). Browsers without
