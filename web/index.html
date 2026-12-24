@@ -298,6 +298,20 @@
     cursor: pointer;
   }
   .volume-slider:disabled { opacity: 0.5; cursor: not-allowed; }
+  #viewer-adaptive {
+    min-width: 48px;
+    padding: 7px 9px;
+    font-size: 11px;
+    letter-spacing: 0.02em;
+    color: var(--muted);
+  }
+  #viewer-adaptive[aria-pressed="true"] {
+    color: #fff;
+    background: rgba(79, 140, 255, 0.24);
+    border-color: rgba(79, 140, 255, 0.45);
+  }
+  #viewer-adaptive:hover:not(:disabled) { background: rgba(255, 255, 255, 0.1); }
+  #viewer-adaptive[aria-pressed="true"]:hover:not(:disabled) { background: rgba(79, 140, 255, 0.32); }
 
   @media (max-width: 640px) {
     .host-wrap { padding: 12px; }
@@ -417,6 +431,7 @@
           </button>
           <input id="viewer-volume" class="volume-slider" type="range" min="0" max="100" step="1" value="100" aria-label="Volume">
         </div>
+        <button id="viewer-adaptive" class="btn icon player-btn" type="button" title="Adaptive playback delay: on (70–250 ms)" aria-label="Disable adaptive playback delay" aria-pressed="true">Auto</button>
         <button id="viewer-fullscreen" class="btn icon player-btn" type="button" title="Toggle fullscreen" aria-label="Toggle fullscreen" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>
         </button>
@@ -1873,6 +1888,7 @@
     const audioControls = $('#viewer-audio-controls');
     const audioButton = $('#viewer-audio');
     const volumeSlider = $('#viewer-volume');
+    const adaptiveButton = $('#viewer-adaptive');
     const fullscreenButton = $('#viewer-fullscreen');
     const stage = $('#stage');
 
@@ -1911,6 +1927,7 @@
     let syncEarlySincePerfMs = null;
     let syncEarlyMaxOffsetMs = null;
     let paused = false;
+    let adaptiveEnabled = true;
     const audioSources = new Set();
 
     // Shared A/V timeline: packet timestamps are host performance.now-based
@@ -1930,6 +1947,9 @@
     // headroom. Video is always required for decay; audio timing is included
     // only while audio is present and yielding fresh decoded output, so muted
     // and video-only streams can decay on video evidence alone.
+    //
+    // Viewers can disable adaptation with the Auto toggle. That immediately
+    // fixes playback at the 70ms minimum and accepts any resulting stalls.
     const PLAYBACK_DELAY_START_MS = 70;
     const PLAYBACK_DELAY_STEP_MS = 33;
     const PLAYBACK_DELAY_MAX_MS = 250;
@@ -2076,7 +2096,53 @@
       delayDot.dataset.delayMs = String(playbackDelayMs);
     }
 
+    function updateAdaptiveToggle() {
+      adaptiveButton.setAttribute('aria-pressed', adaptiveEnabled ? 'true' : 'false');
+      adaptiveButton.title = adaptiveEnabled
+        ? 'Adaptive playback delay: on (70–250 ms); click to fix at 70 ms'
+        : 'Adaptive playback delay: off; fixed at 70 ms';
+      adaptiveButton.setAttribute('aria-label', adaptiveEnabled
+        ? 'Disable adaptive playback delay'
+        : 'Enable adaptive playback delay');
+    }
+
+    function lowerPlaybackDelayTo(nextDelayMs, restartAdaptiveWindow, now = performance.now()) {
+      const clamped = Math.max(PLAYBACK_DELAY_START_MS, Math.min(PLAYBACK_DELAY_MAX_MS, nextDelayMs));
+      if (clamped >= playbackDelayMs) return false;
+      playbackDelayMs = clamped;
+      updateDelayIndicator();
+      // Lowering the shared timeline moves audio earlier. Drop already-scheduled
+      // nodes so the next decoded packet starts on the new timeline instead of
+      // overlapping the old one.
+      stopScheduledAudio();
+      audioScheduledUntil = 0;
+      syncLateSincePerfMs = null;
+      syncLateMinOffsetMs = null;
+      resetAdaptiveWindow();
+      if (restartAdaptiveWindow && adaptiveEnabled) beginAdaptiveWindow(now);
+      return true;
+    }
+
+    function setAdaptivePlaybackEnabled(enabled) {
+      enabled = !!enabled;
+      if (adaptiveEnabled === enabled) {
+        updateAdaptiveToggle();
+        return;
+      }
+      adaptiveEnabled = enabled;
+      if (!adaptiveEnabled && playbackDelayMs > PLAYBACK_DELAY_START_MS) {
+        lowerPlaybackDelayTo(PLAYBACK_DELAY_START_MS, false);
+      } else {
+        resetAdaptiveWindow();
+      }
+      updateAdaptiveToggle();
+    }
+
     function bumpAdaptivePlaybackDelay(now) {
+      if (!adaptiveEnabled) {
+        resetDecayObservation();
+        return;
+      }
       if (playbackDelayMs >= PLAYBACK_DELAY_MAX_MS) {
         resetDecayObservation();
         beginAdaptiveWindow(now);
@@ -2095,6 +2161,7 @@
     }
 
     function recordAdaptiveSample(kind, stalled, now = performance.now()) {
+      if (!adaptiveEnabled) return false;
       if (stalled) resetDecayObservation();
       if (!adaptiveWindow.active || paused || document.hidden) return false;
       if (kind === 'audio' && (audioMuted || !audioCtx || audioCtx.state !== 'running')) return false;
@@ -2140,6 +2207,7 @@
     }
 
     function decayWindowEligible(now) {
+      if (!adaptiveEnabled) return false;
       if (playbackDelayMs <= PLAYBACK_DELAY_START_MS) return false;
       if (paused || document.hidden) return false;
       if (!lastStatus || !lastStatus.live) return false;
@@ -2148,6 +2216,7 @@
     }
 
     function recordDecayTiming(kind, timestampUs, readyAtPerfMs = performance.now()) {
+      if (!adaptiveEnabled) return;
       if (!Number.isFinite(timestampUs) || timestampUs < 0) return;
       if (!decayWindowEligible(readyAtPerfMs)) return;
       const candidateDelayMs = playbackDelayMs - PLAYBACK_DELAY_STEP_MS;
@@ -2167,25 +2236,15 @@
     }
 
     function decayAdaptivePlaybackDelay(now) {
-      if (playbackDelayMs <= PLAYBACK_DELAY_START_MS) {
+      if (!adaptiveEnabled || playbackDelayMs <= PLAYBACK_DELAY_START_MS) {
         resetDecayObservation();
         return;
       }
-      playbackDelayMs = Math.max(PLAYBACK_DELAY_START_MS, playbackDelayMs - PLAYBACK_DELAY_STEP_MS);
-      updateDelayIndicator();
-      // Lowering the shared timeline moves audio earlier. Drop already-scheduled
-      // nodes so the next decoded packet starts on the new timeline instead of
-      // overlapping the old one.
-      stopScheduledAudio();
-      audioScheduledUntil = 0;
-      syncLateSincePerfMs = null;
-      syncLateMinOffsetMs = null;
-      resetAdaptiveWindow();
-      beginAdaptiveWindow(now);
+      lowerPlaybackDelayTo(playbackDelayMs - PLAYBACK_DELAY_STEP_MS, true, now);
     }
 
     function evaluateDecayWindow(now) {
-      if (!decayObservation.active) return false;
+      if (!adaptiveEnabled || !decayObservation.active) return false;
       const video = decayObservation.video;
       const videoOk = video.samples >= DECAY_MIN_VIDEO_SAMPLES
         && video.virtualStalls / video.samples <= DECAY_MAX_VIRTUAL_STALL_RATIO;
@@ -2216,8 +2275,8 @@
       syncEarlySincePerfMs = null;
       syncEarlyMaxOffsetMs = null;
       stopScheduledAudio();
-      // Preserve playbackDelayMs across reconnects; only a page refresh resets
-      // the adaptive delay to its 70ms starting value.
+      // Preserve playbackDelayMs and the adaptive toggle across reconnects;
+      // a page refresh restores the default adaptive mode at 70ms.
       resetAdaptiveWindow();
     }
 
@@ -2773,6 +2832,7 @@
       if (fpsEstimate > 0) smallStatus.textContent = fpsEstimate + ' fps decoded';
       const now = Number.isFinite(observedAt) ? observedAt : performance.now();
       if (!adaptiveWindow.active) {
+        if (!adaptiveEnabled) return;
         // Do not charge initial sync calibration, cached-GOP replay, or
         // join-time decoder jitter to the connection. The weighted window
         // starts once the timeline has settled.
@@ -3100,6 +3160,10 @@
       setPlaybackPaused(!paused);
     });
 
+    adaptiveButton.addEventListener('click', () => {
+      setAdaptivePlaybackEnabled(!adaptiveEnabled);
+    });
+
     audioButton.addEventListener('click', async () => {
       if (!audioConfig) return;
       if (audioMuted) {
@@ -3175,6 +3239,7 @@
 
     updatePlayButton();
     updateAudioButton();
+    updateAdaptiveToggle();
     updateDelayIndicator();
     connectViewer(false);
   }

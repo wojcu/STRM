@@ -65,12 +65,15 @@ The static host/viewer page is available at
   timing is included only when audio is present and producing fresh decoded
   output. Audio packets are decoded even while the viewer is muted so muted
   viewers still contribute audio timing evidence. Any real playback stall resets
-  the decay evidence. Video renders directly on the smooth `performance.now`
-  timeline while audio maps the same timeline into a sample-rate-matched
-  `AudioContext` through a smoothed clock offset. Brief network stalls are
-  absorbed by dropping late media rather than rebasing the timeline; only
-  sustained latency beyond the playback ceiling re-anchors playback. The same
-  timeline is kept across live reconfiguration and pause/resume.
+  the decay evidence. The viewer's `Auto` toggle disables adaptation, immediately
+  fixing the delay at the 70ms minimum and accepting any resulting stalls (the
+  toggle is preserved across reconnects and resets to adaptive on page reload).
+  Video renders directly on the smooth `performance.now` timeline while audio
+  maps the same timeline into a sample-rate-matched `AudioContext` through a
+  smoothed clock offset. Brief network stalls are absorbed by dropping late
+  media rather than rebasing the timeline; only sustained latency beyond the
+  playback ceiling re-anchors playback. The same timeline is kept across live
+  reconfiguration and pause/resume.
 * **Server relay**: a small Rust (axum/tokio) server authenticates the single host
   connection with the generated token, optionally requires a viewer token for
   viewer connections, fans out H.264 frames and Opus audio packets
