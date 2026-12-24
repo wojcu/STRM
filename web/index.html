@@ -1923,8 +1923,13 @@
     // when its own connection cannot keep up. A 5s observation window weights
     // stalls later in the window more heavily, because early stalls are mostly
     // startup/keyframe/decode warm-up. Very poor links are caught after 3s
-    // instead of waiting for the full window. The delay is intentionally
-    // up-only for a page session; refreshing the page resets it to 70ms.
+    // instead of waiting for the full window.
+    //
+    // After a long clean period, the delay can decay one 33ms step when raw
+    // arrival/decode timing at the next lower delay still has comfortable
+    // headroom. Video is always required for decay; audio timing is included
+    // only while audio is present and yielding fresh decoded output, so muted
+    // and video-only streams can decay on video evidence alone.
     const PLAYBACK_DELAY_START_MS = 70;
     const PLAYBACK_DELAY_STEP_MS = 33;
     const PLAYBACK_DELAY_MAX_MS = 250;
@@ -1933,6 +1938,13 @@
     const ADAPTIVE_EARLY_STALL_RATIO = 0.30;
     const ADAPTIVE_STALL_RATIO = 0.01;
     const ADAPTIVE_MIN_SAMPLES = 20;
+    const DECAY_WINDOW_MS = 30000;
+    const DECAY_MIN_VIDEO_SAMPLES = 90;
+    const DECAY_MIN_AUDIO_SAMPLES = 40;
+    const DECAY_AUDIO_FRESH_MS = 1000;
+    const DECAY_MAX_VIRTUAL_STALL_RATIO = 0.005;
+    const DECAY_VIDEO_SAFETY_MS = 10;
+    const DECAY_AUDIO_SAFETY_MS = 20;
     const VIDEO_RENDER_LEAD_MS = 8;
     const VIDEO_STALL_LATE_MS = 25;
     const VIDEO_STALE_DROP_MS = 60;
@@ -1959,6 +1971,12 @@
       startPerfMs: 0,
       video: { samples: 0, stalls: 0, weightedStalls: 0 },
       audio: { samples: 0, stalls: 0, weightedStalls: 0 },
+    };
+    const decayObservation = {
+      active: false,
+      startPerfMs: 0,
+      video: { samples: 0, virtualStalls: 0, lastSamplePerfMs: 0 },
+      audio: { samples: 0, virtualStalls: 0, lastSamplePerfMs: 0 },
     };
 
     const viewerClientId = (() => {
@@ -2013,6 +2031,7 @@
       adaptiveWindow.startPerfMs = 0;
       adaptiveWindow.video = newAdaptiveCounters();
       adaptiveWindow.audio = newAdaptiveCounters();
+      resetDecayObservation();
     }
 
     function beginAdaptiveWindow(now = performance.now()) {
@@ -2059,6 +2078,7 @@
 
     function bumpAdaptivePlaybackDelay(now) {
       if (playbackDelayMs >= PLAYBACK_DELAY_MAX_MS) {
+        resetDecayObservation();
         beginAdaptiveWindow(now);
         return;
       }
@@ -2070,10 +2090,12 @@
       audioScheduledUntil = 0;
       syncLateSincePerfMs = null;
       syncLateMinOffsetMs = null;
+      resetDecayObservation();
       beginAdaptiveWindow(now);
     }
 
     function recordAdaptiveSample(kind, stalled, now = performance.now()) {
+      if (stalled) resetDecayObservation();
       if (!adaptiveWindow.active || paused || document.hidden) return false;
       if (kind === 'audio' && (audioMuted || !audioCtx || audioCtx.state !== 'running')) return false;
       const elapsed = Math.max(0, now - adaptiveWindow.startPerfMs);
@@ -2099,6 +2121,87 @@
       return false;
     }
 
+    function newDecayCounters() {
+      return { samples: 0, virtualStalls: 0, lastSamplePerfMs: 0 };
+    }
+
+    function resetDecayObservation() {
+      decayObservation.active = false;
+      decayObservation.startPerfMs = 0;
+      decayObservation.video = newDecayCounters();
+      decayObservation.audio = newDecayCounters();
+    }
+
+    function beginDecayWindow(now = performance.now()) {
+      decayObservation.active = true;
+      decayObservation.startPerfMs = now;
+      decayObservation.video = newDecayCounters();
+      decayObservation.audio = newDecayCounters();
+    }
+
+    function decayWindowEligible(now) {
+      if (playbackDelayMs <= PLAYBACK_DELAY_START_MS) return false;
+      if (paused || document.hidden) return false;
+      if (!lastStatus || !lastStatus.live) return false;
+      if (syncBaseOffsetMs === null || !Number.isFinite(syncBaseOffsetMs)) return false;
+      return syncLockedAtPerfMs > 0 && now >= syncLockedAtPerfMs;
+    }
+
+    function recordDecayTiming(kind, timestampUs, readyAtPerfMs = performance.now()) {
+      if (!Number.isFinite(timestampUs) || timestampUs < 0) return;
+      if (!decayWindowEligible(readyAtPerfMs)) return;
+      const candidateDelayMs = playbackDelayMs - PLAYBACK_DELAY_STEP_MS;
+      const candidateDuePerfMs = timestampUs / 1000 + syncBaseOffsetMs + candidateDelayMs;
+      if (!Number.isFinite(candidateDuePerfMs)) return;
+      if (!decayObservation.active) beginDecayWindow(readyAtPerfMs);
+      const tracker = kind === 'video' ? decayObservation.video : decayObservation.audio;
+      const safetyMs = kind === 'video' ? DECAY_VIDEO_SAFETY_MS : DECAY_AUDIO_SAFETY_MS;
+      tracker.samples += 1;
+      tracker.lastSamplePerfMs = readyAtPerfMs;
+      // A frame/packet too close to the hypothetical deadline at the next lower
+      // delay counts as a virtual stall and keeps the current delay.
+      if (candidateDuePerfMs - readyAtPerfMs < safetyMs) tracker.virtualStalls += 1;
+      if (readyAtPerfMs - decayObservation.startPerfMs >= DECAY_WINDOW_MS) {
+        evaluateDecayWindow(readyAtPerfMs);
+      }
+    }
+
+    function decayAdaptivePlaybackDelay(now) {
+      if (playbackDelayMs <= PLAYBACK_DELAY_START_MS) {
+        resetDecayObservation();
+        return;
+      }
+      playbackDelayMs = Math.max(PLAYBACK_DELAY_START_MS, playbackDelayMs - PLAYBACK_DELAY_STEP_MS);
+      updateDelayIndicator();
+      // Lowering the shared timeline moves audio earlier. Drop already-scheduled
+      // nodes so the next decoded packet starts on the new timeline instead of
+      // overlapping the old one.
+      stopScheduledAudio();
+      audioScheduledUntil = 0;
+      syncLateSincePerfMs = null;
+      syncLateMinOffsetMs = null;
+      resetAdaptiveWindow();
+      beginAdaptiveWindow(now);
+    }
+
+    function evaluateDecayWindow(now) {
+      if (!decayObservation.active) return false;
+      const video = decayObservation.video;
+      const videoOk = video.samples >= DECAY_MIN_VIDEO_SAMPLES
+        && video.virtualStalls / video.samples <= DECAY_MAX_VIRTUAL_STALL_RATIO;
+      const audio = decayObservation.audio;
+      const audioFresh = audio.samples >= DECAY_MIN_AUDIO_SAMPLES
+        && now - audio.lastSamplePerfMs <= DECAY_AUDIO_FRESH_MS;
+      const audioOk = !audioFresh
+        || audio.virtualStalls / audio.samples <= DECAY_MAX_VIRTUAL_STALL_RATIO;
+      if (videoOk && audioOk && playbackDelayMs > PLAYBACK_DELAY_START_MS) {
+        decayAdaptivePlaybackDelay(now);
+        return true;
+      }
+      beginDecayWindow(now);
+      return false;
+    }
+
     function resetPlaybackSync() {
       clearVideoQueue();
       if (pendingFrame) {
@@ -2120,6 +2223,7 @@
 
     function resetDecoder() {
       decoderGen++;
+      resetDecayObservation();
       awaitingKeyframe = true;
       clearVideoQueue();
       if (pendingFrame) {
@@ -2273,6 +2377,7 @@
           if (syncLateMinOffsetMs - syncBaseOffsetMs > 40) {
             syncBaseOffsetMs = syncLateMinOffsetMs;
             stopScheduledAudio();
+            resetDecayObservation();
           }
           syncLateSincePerfMs = null;
           syncLateMinOffsetMs = null;
@@ -2292,6 +2397,7 @@
         if (now - syncEarlySincePerfMs >= SYNC_REBASE_HOLD_MS) {
           syncBaseOffsetMs = syncEarlyMaxOffsetMs;
           stopScheduledAudio();
+          resetDecayObservation();
           syncEarlySincePerfMs = null;
           syncEarlyMaxOffsetMs = null;
         }
@@ -2356,6 +2462,7 @@
 
     function resetAudioDecoder() {
       audioDecoderGen++;
+      resetDecayObservation();
       if (audioDecoder) {
         try { audioDecoder.close(); } catch (_) {}
         audioDecoder = null;
@@ -2402,6 +2509,7 @@
             if (generation !== audioDecoderGen) return;
             console.warn('STRM audio decode error:', error);
             audioDecoder = null;
+            resetDecayObservation();
             try { created.close(); } catch (_) {}
           },
         });
@@ -2449,11 +2557,13 @@
         console.warn('STRM audio decode submit failed:', error);
         try { audioDecoder.close(); } catch (_) {}
         audioDecoder = null;
+        resetDecayObservation();
       }
     }
 
     function scheduleAudio(audioData) {
       try {
+        recordDecayTiming('audio', audioData.timestamp, performance.now());
         if (paused || audioMuted) return;
         const ctx = ensureAudioContext();
         if (!ctx || !audioGain || ctx.state !== 'running') return;
@@ -2541,6 +2651,7 @@
         recordAdaptiveSample('audio', stalled, now);
       } catch (error) {
         console.warn('STRM audio playback failed:', error);
+        resetDecayObservation();
       } finally {
         try { audioData.close(); } catch (_) {}
       }
@@ -2564,6 +2675,7 @@
           if (generation !== decoderGen) return;
           console.warn('STRM decode error:', error);
           decoder = null;
+          resetDecayObservation();
           awaitingKeyframe = true;
           try { created.close(); } catch (_) {}
           if (lastStatus && lastStatus.live) {
@@ -2723,6 +2835,7 @@
     }
 
     function scheduleRender(frame) {
+      recordDecayTiming('video', frame.timestamp, performance.now());
       if (paused) {
         if (pendingFrame) {
           try { pendingFrame.close(); } catch (_) {}
@@ -2733,6 +2846,7 @@
       videoQueue.push(frame);
       if (videoQueue.length > VIDEO_QUEUE_LIMIT) {
         const dropped = videoQueue.shift();
+        resetDecayObservation();
         try { dropped.close(); } catch (_) {}
       }
       requestRenderTick();

@@ -59,14 +59,18 @@ The static host/viewer page is available at
   the full window. Stall accounting is based on frames missing their
   presentation deadline, including late-dropped frames, not on gaps in the
   source's frame cadence, so lower-fps sources and host-side capture/decode
-  jitter do not inflate the viewer's delay. The delay is up-only for a page
-  session, so refreshing the viewer resets it to 70ms. Video
-  renders directly on the smooth `performance.now` timeline while audio maps the
-  same timeline into a sample-rate-matched `AudioContext` through a smoothed
-  clock offset. Brief network stalls are absorbed by dropping late media rather
-  than rebasing the timeline; only sustained latency beyond the playback
-  ceiling re-anchors playback. The same timeline is kept across live
-  reconfiguration and pause/resume.
+  jitter do not inflate the viewer's delay. After a 30-second clean run, the
+  delay decays one 33ms step when raw arrival/decode timing at the next lower
+  delay still has safety headroom; video timing is always required, while audio
+  timing is included only when audio is present and producing fresh decoded
+  output. Audio packets are decoded even while the viewer is muted so muted
+  viewers still contribute audio timing evidence. Any real playback stall resets
+  the decay evidence. Video renders directly on the smooth `performance.now`
+  timeline while audio maps the same timeline into a sample-rate-matched
+  `AudioContext` through a smoothed clock offset. Brief network stalls are
+  absorbed by dropping late media rather than rebasing the timeline; only
+  sustained latency beyond the playback ceiling re-anchors playback. The same
+  timeline is kept across live reconfiguration and pause/resume.
 * **Server relay**: a small Rust (axum/tokio) server authenticates the single host
   connection with the generated token, optionally requires a viewer token for
   viewer connections, fans out H.264 frames and Opus audio packets
@@ -78,10 +82,11 @@ The static host/viewer page is available at
 * **Viewer playback** uses WebCodecs `VideoDecoder`, queues decoded frames until
   their shared-timeline presentation time, and paints them to a canvas. Audio is
   decoded with WebCodecs `AudioDecoder` and scheduled via Web Audio on the same
-  timeline. Viewers start muted; the bottom playback bar provides play/pause,
-  mute and a volume slider, plus fullscreen. A small bottom-left dot shows the
-  current adaptive delay, shifting from green at 70ms to red at 250ms with the
-  exact value on hover. No external JS/CSS/fonts are used. Viewers automatically
+  timeline; decoding continues while muted so timing evidence remains available.
+  Viewers start muted; the bottom playback bar provides play/pause, mute and a
+  volume slider, plus fullscreen. A small bottom-left dot shows the current
+  adaptive delay, shifting from green at 70ms to red at 250ms with the exact
+  value on hover. No external JS/CSS/fonts are used. Viewers automatically
   reconnect with backoff and recover from the cached GOP/keyframe.
 * The host and viewer UI is a single self-contained page: `web/index.html`. The
   server serves it at `/` (embedded in the binary), and the same file can be hosted
