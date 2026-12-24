@@ -44,15 +44,24 @@ The static host/viewer page is available at
   Opus configured for music (`application: "audio"`, `signal: "music"`, no DTX
   or FEC, 192 kbps stereo / 96 kbps mono) and relayed as independent packets.
   Microphone capture is not implemented.
+* **A/V synchronization**: host video frames and audio buffers are stamped from
+  one shared `performance.now()`-based clock (audio uses a sample-continuous
+  timeline anchored to that clock). Viewers derive one playback timeline from
+  the stream timestamps plus a small jitter buffer and schedule both canvas
+  rendering and Web Audio against it; while audio is enabled, video follows the
+  audio scheduling anchor so AudioContext clock drift cannot separate them.
+  The same timeline is kept across live reconfiguration and pause/resume.
 * **Server relay**: a small Rust (axum/tokio) server authenticates the single host
   connection with the generated token, fans out H.264 frames and Opus audio packets
   over WebSocket to all viewers, caches the latest video/audio config and GOP so
   late joiners start immediately, and tracks viewer count and connection state.
-* **Viewer playback** uses WebCodecs `VideoDecoder` and paints frames to a canvas.
-  Audio is decoded with WebCodecs `AudioDecoder` and played via Web Audio.
-  Viewers start muted; the bottom playback bar provides play/pause, mute and a
-  volume slider, plus fullscreen. No external JS/CSS/fonts are used. Viewers
-  automatically reconnect with backoff and recover from the cached GOP/keyframe.
+* **Viewer playback** uses WebCodecs `VideoDecoder`, queues decoded frames until
+  their shared-timeline presentation time, and paints them to a canvas. Audio is
+  decoded with WebCodecs `AudioDecoder` and scheduled via Web Audio on the same
+  timeline. Viewers start muted; the bottom playback bar provides play/pause,
+  mute and a volume slider, plus fullscreen. No external JS/CSS/fonts are used.
+  Viewers automatically reconnect with backoff and recover from the cached
+  GOP/keyframe.
 * The host and viewer UI is a single self-contained page: `web/index.html`. The
   server serves it at `/` (embedded in the binary), and the same file can be hosted
   anywhere else statically, including the GitHub Pages copy at
@@ -187,6 +196,8 @@ WebSocket endpoint: `/ws`
   * Frame (type `2`): `[2][u8 flags (bit0 = keyframe)][u64 timestamp_us][u32 data_len][AVCC bytes]`
   * Audio config (type `3`): `[3][u32 sample_rate][u32 channels][u32 description_len][description bytes]`
   * Audio packet (type `4`): `[4][u64 timestamp_us][u32 data_len][Opus bytes]`
+  * Frame and audio timestamps are microseconds on the same host clock (the host
+    page's `performance.now()`), so viewers can align the two streams.
 * Host text `{"type":"stop"}` clears the live stream while keeping the host
   connected; host disconnect also clears it.
 * HTTP: `GET /` and `GET /index.html` serve the page; `GET /api/status` returns

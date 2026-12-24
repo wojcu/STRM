@@ -579,7 +579,7 @@
     let audioConfigMessage = null;
     let audioConfigNeedsSend = false;
     let audioLastDescription = null;
-    let audioTimestampBaseUs = null;
+    let audioNextInputTimestampUs = null;
     let audioSampleRate = 0;
     let audioChannels = 0;
     let configMessage = null;
@@ -925,17 +925,12 @@
       }
       const len = chunk.byteLength;
       if (!len) return;
-      let rawTs = Math.round(chunk.timestamp);
-      if (!Number.isFinite(rawTs) || rawTs < 0) {
-        rawTs = audioTimestampBaseUs === null ? 0 : audioTimestampBaseUs;
-      }
-      if (audioTimestampBaseUs === null) audioTimestampBaseUs = rawTs;
-      let timestampUs = rawTs - audioTimestampBaseUs;
+      let timestampUs = Math.round(chunk.timestamp);
       if (!Number.isFinite(timestampUs) || timestampUs < 0) timestampUs = 0;
       const out = new Uint8Array(AUDIO_HEADER_LEN + len);
       const dv = new DataView(out.buffer);
       dv.setUint8(0, MSG_AUDIO);
-      dv.setBigUint64(1, BigInt(Math.round(timestampUs)));
+      dv.setBigUint64(1, BigInt(timestampUs));
       dv.setUint32(9, len);
       chunk.copyTo(out.subarray(AUDIO_HEADER_LEN));
       hostSend(out);
@@ -998,7 +993,6 @@
       audioConfigMessage = null;
       audioConfigNeedsSend = false;
       audioLastDescription = null;
-      audioTimestampBaseUs = null;
       updateAudioConfig(sr, ch, new Uint8Array(0));
       return true;
     }
@@ -1007,33 +1001,46 @@
       if (!audioActive || !capturing) return;
       if (!audioEncoder && !ensureAudioEncoder(frame.sampleRate, frame.numberOfChannels)) return;
       if (!audioEncoder || audioEncoder.state !== 'configured') return;
+      const frames = frame.numberOfFrames || 0;
+      const sampleRate = frame.sampleRate || 0;
+      const channels = Math.min(2, frame.numberOfChannels || 0);
+      if (!frames || !sampleRate || !channels) return;
+      const durationUs = (frames * 1000000) / sampleRate;
+      const nowUs = performance.now() * 1000;
+      if (audioNextInputTimestampUs === null) {
+        // AudioData timestamps refer to the start of the buffer; the frame is
+        // delivered at the end of its buffer window.
+        audioNextInputTimestampUs = nowUs - durationUs;
+      } else if (Math.abs((audioNextInputTimestampUs + durationUs) - nowUs) > 500000) {
+        // The track stalled or resumed after a long gap; re-anchor to the
+        // shared host clock so audio does not drift away from video.
+        audioNextInputTimestampUs = nowUs - durationUs;
+      }
+      const timestampUs = Math.round(audioNextInputTimestampUs);
+      audioNextInputTimestampUs += durationUs;
       if (audioEncoder.encodeQueueSize > 12) return;
-      let input = frame;
+
+      const data = new Float32Array(frames * channels);
+      const plane = new Float32Array(frames);
+      for (let ch = 0; ch < channels; ch++) {
+        frame.copyTo(plane, { planeIndex: ch, format: 'f32-planar' });
+        data.set(plane, ch * frames);
+      }
+      let input = null;
       try {
-        if (frame.numberOfChannels > 2) {
-          const frames = frame.numberOfFrames;
-          const data = new Float32Array(frames * 2);
-          const plane = new Float32Array(frames);
-          for (let ch = 0; ch < 2; ch++) {
-            frame.copyTo(plane, { planeIndex: ch, format: 'f32-planar' });
-            data.set(plane, ch * frames);
-          }
-          input = new AudioData({
-            format: 'f32-planar',
-            sampleRate: frame.sampleRate,
-            numberOfFrames: frames,
-            numberOfChannels: 2,
-            timestamp: frame.timestamp,
-            data,
-          });
-        }
+        input = new AudioData({
+          format: 'f32-planar',
+          sampleRate,
+          numberOfFrames: frames,
+          numberOfChannels: channels,
+          timestamp: timestampUs,
+          data,
+        });
         audioEncoder.encode(input);
       } catch (error) {
         showHostError('Audio encode failed: ' + (error && error.message ? error.message : error));
       } finally {
-        if (input !== frame) {
-          try { input.close(); } catch (_) {}
-        }
+        try { if (input) input.close(); } catch (_) {}
       }
     }
 
@@ -1148,7 +1155,7 @@
       audioConfigMessage = null;
       audioConfigNeedsSend = false;
       audioLastDescription = null;
-      audioTimestampBaseUs = null;
+      audioNextInputTimestampUs = null;
       audioSampleRate = 0;
       audioChannels = 0;
       if (typeof MediaStreamTrackProcessor === 'function') {
@@ -1171,7 +1178,7 @@
       audioConfigMessage = null;
       audioConfigNeedsSend = false;
       audioLastDescription = null;
-      audioTimestampBaseUs = null;
+      audioNextInputTimestampUs = null;
       audioSampleRate = 0;
       audioChannels = 0;
       if (displayAudioTrack) {
@@ -1202,10 +1209,6 @@
         try { if (newEncoder && newEncoder.state !== 'closed') newEncoder.close(); } catch (_) {}
         throw error;
       }
-    }
-
-    function normalizeSourceTimestampUs(value) {
-      return Number.isFinite(value) && value >= 0 ? value : performance.now() * 1000;
     }
 
     function shouldAcceptSourceTimestamp(rawTimestampUs) {
@@ -1249,18 +1252,13 @@
       }
     }
 
-    function encodeCurrentFrame(metadata) {
+    function encodeCurrentFrame() {
       if (!encodingActive || !encoder || encoder.state !== 'configured') return;
       if (encoder.encodeQueueSize > 3) return; // drop frame rather than build latency
       if (hostPreview.readyState < 2 || !hostPreview.videoWidth) return;
 
-      let rawTimestampUs;
-      if (metadata && typeof metadata.mediaTime === 'number' && Number.isFinite(metadata.mediaTime)) {
-        rawTimestampUs = metadata.mediaTime * 1000000;
-      } else {
-        rawTimestampUs = performance.now() * 1000;
-      }
-      if (!shouldAcceptSourceTimestamp(normalizeSourceTimestampUs(rawTimestampUs))) return;
+      const rawTimestampUs = performance.now() * 1000;
+      if (!shouldAcceptSourceTimestamp(rawTimestampUs)) return;
       const timestampUs = nextTimestampUs(rawTimestampUs);
 
       let frame;
@@ -1284,7 +1282,10 @@
     function encodeTrackFrame(sourceFrame) {
       if (!encodingActive || !encoder || encoder.state !== 'configured') return;
       if (encoder.encodeQueueSize > 3) return;
-      const rawTimestampUs = normalizeSourceTimestampUs(sourceFrame.timestamp);
+      // Use the same performance.now-based clock as audio. Track-intrinsic
+      // video timestamps have an independent epoch and cannot be compared
+      // with audio timestamps directly.
+      const rawTimestampUs = performance.now() * 1000;
       if (!shouldAcceptSourceTimestamp(rawTimestampUs)) return;
       const timestampUs = nextTimestampUs(rawTimestampUs);
 
@@ -1718,6 +1719,7 @@
     let decoderConfig = null;
     let awaitingKeyframe = true;
     let pendingFrame = null;
+    let videoQueue = [];
     let rafId = 0;
     let firstFrameRendered = false;
     let lastStatus = null;
@@ -1731,10 +1733,25 @@
     let audioGain = null;
     let audioMuted = true;
     let audioVolume = 1;
-    let audioNextTime = 0;
-    let audioLastTimestampSec = -1;
+    let audioAnchor = null;
+    let audioScheduledUntil = 0;
+    let syncBaseOffsetMs = null;
+    let syncMaxTsMs = -Infinity;
+    let syncLateStreak = 0;
     let paused = false;
     const audioSources = new Set();
+
+    // Shared A/V timeline: packet timestamps are host performance.now-based
+    // microseconds. Both audio and video are presented at streamTimestamp +
+    // syncBaseOffsetMs + PLAYBACK_DELAY_MS so network/decode jitter is absorbed
+    // and neither stream can drift ahead of the other.
+    const PLAYBACK_DELAY_MS = 180;
+    const VIDEO_RENDER_LEAD_MS = 8;
+    const VIDEO_STALE_DROP_MS = 400;
+    const VIDEO_QUEUE_LIMIT = 10;
+    const AUDIO_RETARGET_DISCONTINUITY_SEC = 0.5;
+    const AUDIO_LATE_DROP_SEC = 0.03;
+    const AUDIO_OVERLAP_DROP_SEC = 0.01;
 
     const viewerClientId = (() => {
       const storageKey = 'strm-viewer-client';
@@ -1767,9 +1784,33 @@
       overlay.hidden = true;
     }
 
+    function clearVideoQueue() {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      for (const frame of videoQueue) {
+        try { frame.close(); } catch (_) {}
+      }
+      videoQueue = [];
+    }
+
+    function resetPlaybackSync() {
+      clearVideoQueue();
+      if (pendingFrame) {
+        try { pendingFrame.close(); } catch (_) {}
+        pendingFrame = null;
+      }
+      syncBaseOffsetMs = null;
+      syncMaxTsMs = -Infinity;
+      syncLateStreak = 0;
+      stopScheduledAudio();
+    }
+
     function resetDecoder() {
       decoderGen++;
       awaitingKeyframe = true;
+      clearVideoQueue();
       if (pendingFrame) {
         try { pendingFrame.close(); } catch (_) {}
         pendingFrame = null;
@@ -1839,6 +1880,93 @@
       playButton.setAttribute('aria-label', label);
     }
 
+    function perfMsToContextTime(perfMs) {
+      const ctx = audioCtx;
+      if (!ctx) return NaN;
+      try {
+        const out = typeof ctx.getOutputTimestamp === 'function' ? ctx.getOutputTimestamp() : null;
+        if (out && out.contextTime > 0 && out.performanceTime > 0) {
+          return out.contextTime + (perfMs - out.performanceTime) / 1000;
+        }
+      } catch (_) {}
+      const outputLatency = Number.isFinite(ctx.outputLatency) && ctx.outputLatency > 0
+        ? ctx.outputLatency
+        : (Number.isFinite(ctx.baseLatency) ? ctx.baseLatency : 0);
+      return ctx.currentTime + (perfMs - performance.now()) / 1000 - outputLatency;
+    }
+
+    function contextTimeToPerfMs(ctxTime) {
+      const ctx = audioCtx;
+      if (!ctx) return NaN;
+      try {
+        const out = typeof ctx.getOutputTimestamp === 'function' ? ctx.getOutputTimestamp() : null;
+        if (out && out.contextTime > 0 && out.performanceTime > 0) {
+          return out.performanceTime + (ctxTime - out.contextTime) * 1000;
+        }
+      } catch (_) {}
+      const outputLatency = Number.isFinite(ctx.outputLatency) && ctx.outputLatency > 0
+        ? ctx.outputLatency
+        : (Number.isFinite(ctx.baseLatency) ? ctx.baseLatency : 0);
+      return performance.now() + (ctxTime - ctx.currentTime) * 1000 + outputLatency * 1000;
+    }
+
+    function rebaseSync(offsetMs) {
+      if (syncBaseOffsetMs !== null && Math.abs(offsetMs - syncBaseOffsetMs) < 1) return;
+      syncBaseOffsetMs = offsetMs;
+      // Already scheduled audio belongs to the old timeline; let the next
+      // packet re-anchor on the new one.
+      stopScheduledAudio();
+    }
+
+    function noteStreamTimestamp(tsUs) {
+      if (!Number.isFinite(tsUs) || tsUs < 0) return;
+      const tsMs = tsUs / 1000;
+      const sampleOffset = performance.now() - tsMs;
+      if (syncBaseOffsetMs === null) {
+        syncBaseOffsetMs = sampleOffset;
+        syncMaxTsMs = tsMs;
+        return;
+      }
+      // Cached GOP frames on a late join can be up to a keyframe interval
+      // behind the live edge; never let them define or skew the clock.
+      if (tsMs < syncMaxTsMs - 100) return;
+      if (tsMs > syncMaxTsMs) syncMaxTsMs = tsMs;
+      const delta = sampleOffset - syncBaseOffsetMs;
+      if (delta > PLAYBACK_DELAY_MS - 55) {
+        // Arrival latency grew so much that the playback buffer is nearly
+        // exhausted. Require a short streak so a single delayed packet does
+        // not yank the shared timeline (and cut audio).
+        syncLateStreak++;
+        if (syncLateStreak >= 4) {
+          syncLateStreak = 0;
+          rebaseSync(sampleOffset);
+        }
+        return;
+      }
+      syncLateStreak = 0;
+      if (delta < -400) {
+        // Packets are arriving far earlier than assumed (for example a late
+        // join seeded the clock with an old cached frame); reduce latency.
+        rebaseSync(sampleOffset);
+      }
+    }
+
+    function streamTsToWallClockPerfMs(tsUs) {
+      const tsMs = tsUs / 1000;
+      if (syncBaseOffsetMs === null) return performance.now() + PLAYBACK_DELAY_MS;
+      return tsMs + syncBaseOffsetMs + PLAYBACK_DELAY_MS;
+    }
+
+    function streamTsToPresentPerfMs(tsUs) {
+      const tsMs = tsUs / 1000;
+      if (audioAnchor && audioCtx && audioCtx.state === 'running' && !audioMuted && !paused) {
+        const audioTime = audioAnchor.contextTime + (tsMs - audioAnchor.streamMs) / 1000;
+        const perfMs = contextTimeToPerfMs(audioTime);
+        if (Number.isFinite(perfMs)) return perfMs;
+      }
+      return streamTsToWallClockPerfMs(tsUs);
+    }
+
     function ensureAudioContext() {
       if (audioCtx) return audioCtx;
       const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -1858,20 +1986,24 @@
     }
 
     function stopScheduledAudio() {
-      audioNextTime = 0;
-      audioLastTimestampSec = -1;
+      audioAnchor = null;
+      audioScheduledUntil = 0;
       for (const source of audioSources) {
         try { source.stop(); } catch (_) {}
       }
       audioSources.clear();
     }
 
-    function resetAudioState() {
+    function resetAudioDecoder() {
       audioDecoderGen++;
       if (audioDecoder) {
         try { audioDecoder.close(); } catch (_) {}
         audioDecoder = null;
       }
+    }
+
+    function resetAudioState() {
+      resetAudioDecoder();
       audioConfig = null;
       stopScheduledAudio();
       updateAudioButton();
@@ -1883,11 +2015,7 @@
         updateMediaInfo();
         return;
       }
-      if (audioDecoder) {
-        try { audioDecoder.close(); } catch (_) {}
-        audioDecoder = null;
-      }
-      audioDecoderGen++;
+      resetAudioDecoder();
       audioConfig = config;
       stopScheduledAudio();
       updateAudioButton();
@@ -1944,6 +2072,7 @@
 
     function decodeAudioPacket(packet) {
       if (!audioConfig || paused) return;
+      noteStreamTimestamp(packet.timestampUs);
       if (audioDecoder && audioDecoder.decodeQueueSize > 50) {
         try { audioDecoder.close(); } catch (_) {}
         audioDecoder = null;
@@ -1964,11 +2093,7 @@
 
     function scheduleAudio(audioData) {
       try {
-        if (paused || audioMuted) {
-          audioNextTime = 0;
-          audioLastTimestampSec = -1;
-          return;
-        }
+        if (paused || audioMuted) return;
         const ctx = ensureAudioContext();
         if (!ctx || !audioGain || ctx.state !== 'running') return;
         const channels = Math.min(2, audioData.numberOfChannels || 1);
@@ -1981,27 +2106,56 @@
           audioData.copyTo(plane, { planeIndex: ch, format: 'f32-planar' });
           buffer.copyToChannel(plane, ch);
         }
-        const now = ctx.currentTime;
+        const tsUs = Math.max(0, Math.round(audioData.timestamp));
+        const tsMs = tsUs / 1000;
         const duration = frames / rate;
-        const tsSec = audioData.timestamp / 1000000;
-        let when;
-        if (
-          audioNextTime === 0 ||
-          audioNextTime < now - 0.05 ||
-          (audioLastTimestampSec >= 0 && (tsSec < audioLastTimestampSec - 0.01 || tsSec - audioLastTimestampSec > 0.5))
-        ) {
-          when = now + 0.06;
-        } else {
-          when = Math.max(audioNextTime, now + 0.02);
+        const targetPerfMs = streamTsToWallClockPerfMs(tsUs);
+        const targetCtxTime = perfMsToContextTime(targetPerfMs);
+        if (!Number.isFinite(targetCtxTime)) return;
+
+        // Drop a stale anchor after a timestamp jump or extreme drift so
+        // the new segment starts on the current timeline.
+        if (audioAnchor) {
+          const predicted = audioAnchor.contextTime + (tsMs - audioAnchor.streamMs) / 1000;
+          if (Math.abs(predicted - targetCtxTime) > AUDIO_RETARGET_DISCONTINUITY_SEC) {
+            stopScheduledAudio();
+          }
         }
-        audioLastTimestampSec = tsSec;
-        audioNextTime = when + duration;
+
+        const audibleNowCtx = perfMsToContextTime(performance.now());
+        let when;
+        if (!audioAnchor) {
+          // Ignore stale audio emitted after a pause/backlog rather than
+          // anchoring the video timeline to an old timestamp.
+          if (Number.isFinite(syncMaxTsMs) && tsMs < syncMaxTsMs - 250) {
+            return;
+          }
+          let startCtx = targetCtxTime;
+          if (Number.isFinite(audibleNowCtx) && startCtx < audibleNowCtx + 0.01) {
+            startCtx = audibleNowCtx + 0.02;
+          }
+          audioAnchor = { streamMs: tsMs, contextTime: startCtx };
+          when = startCtx;
+        } else {
+          // Keep a segment sample-accurate relative to its first packet;
+          // video follows the same anchor so AudioContext clock drift cannot
+          // separate the two streams.
+          when = audioAnchor.contextTime + (tsMs - audioAnchor.streamMs) / 1000;
+          if (Number.isFinite(audibleNowCtx) && when < audibleNowCtx - AUDIO_LATE_DROP_SEC) {
+            return;
+          }
+          if (audioScheduledUntil > 0 && when < audioScheduledUntil - AUDIO_OVERLAP_DROP_SEC) {
+            return;
+          }
+        }
+
         const source = ctx.createBufferSource();
         source.buffer = buffer;
         source.connect(audioGain);
         source.onended = () => { audioSources.delete(source); };
         audioSources.add(source);
         source.start(when);
+        audioScheduledUntil = Math.max(audioScheduledUntil, when + duration);
       } catch (error) {
         console.warn('STRM audio playback failed:', error);
       } finally {
@@ -2107,14 +2261,7 @@
       }
     }
 
-    function renderPendingFrame() {
-      if (rafId) {
-        cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
-      const current = pendingFrame;
-      pendingFrame = null;
-      if (!current) return;
+    function drawVideoFrame(current) {
       if (decoderConfig && (canvas.width !== decoderConfig.width || canvas.height !== decoderConfig.height)) {
         canvas.width = decoderConfig.width;
         canvas.height = decoderConfig.height;
@@ -2130,16 +2277,56 @@
       if (fpsEstimate > 0) smallStatus.textContent = fpsEstimate + ' fps decoded';
     }
 
-    function scheduleRender(frame) {
-      if (pendingFrame) {
-        try { pendingFrame.close(); } catch (_) {}
+    function renderTick() {
+      rafId = 0;
+      if (paused) return;
+      const now = performance.now();
+      const dueThreshold = now + VIDEO_RENDER_LEAD_MS;
+      let selected = null;
+      while (videoQueue.length) {
+        const frame = videoQueue[0];
+        const computedDue = streamTsToPresentPerfMs(frame.timestamp);
+        const due = Number.isFinite(computedDue) ? computedDue : now;
+        if (due <= dueThreshold) {
+          videoQueue.shift();
+          if (due < now - VIDEO_STALE_DROP_MS) {
+            // Cached GOP / backlog frame well behind the playback clock.
+            try { frame.close(); } catch (_) {}
+            continue;
+          }
+          if (selected) {
+            try { selected.close(); } catch (_) {}
+          }
+          selected = frame;
+        } else {
+          break;
+        }
       }
-      pendingFrame = frame;
+      if (selected) drawVideoFrame(selected);
+      if (videoQueue.length && !paused) {
+        rafId = requestAnimationFrame(renderTick);
+      }
+    }
+
+    function requestRenderTick() {
       if (paused || rafId) return;
-      rafId = requestAnimationFrame(() => {
-        rafId = 0;
-        if (!paused) renderPendingFrame();
-      });
+      rafId = requestAnimationFrame(renderTick);
+    }
+
+    function scheduleRender(frame) {
+      if (paused) {
+        if (pendingFrame) {
+          try { pendingFrame.close(); } catch (_) {}
+        }
+        pendingFrame = frame;
+        return;
+      }
+      videoQueue.push(frame);
+      if (videoQueue.length > VIDEO_QUEUE_LIMIT) {
+        const dropped = videoQueue.shift();
+        try { dropped.close(); } catch (_) {}
+      }
+      requestRenderTick();
     }
 
     function setPlaybackPaused(next) {
@@ -2149,14 +2336,23 @@
       }
       paused = next;
       if (paused) {
+        clearVideoQueue();
         stopScheduledAudio();
+        // Discard queued decoded/encoded audio so resume starts on the
+        // current live timeline instead of replaying pre-pause packets.
+        resetAudioDecoder();
         if (firstFrameRendered) smallStatus.textContent = 'Paused';
       } else {
         framesRendered = 0;
         fpsWindowStart = performance.now();
         if (lastStatus && lastStatus.live) {
           smallStatus.textContent = '';
-          if (pendingFrame) renderPendingFrame();
+        }
+        if (pendingFrame) {
+          const frame = pendingFrame;
+          pendingFrame = null;
+          videoQueue.push(frame);
+          requestRenderTick();
         }
       }
       updatePlayButton();
@@ -2170,7 +2366,10 @@
         if (config) configureDecoder(config);
       } else if (type === MSG_FRAME) {
         const frame = parseFrameMessage(buffer);
-        if (frame) decodeFrame(frame);
+        if (frame) {
+          noteStreamTimestamp(frame.timestampUs);
+          decodeFrame(frame);
+        }
       } else if (type === MSG_AUDIO_CONFIG) {
         const config = parseAudioConfigMessage(buffer);
         if (config) configureViewerAudio(config);
@@ -2207,6 +2406,7 @@
         firstFrameRendered = false;
         fpsEstimate = 0;
         smallStatus.textContent = '';
+        resetPlaybackSync();
         resetAudioState();
         setViewerPill(message.host_connected ? 'Standby' : 'Offline', false, false);
         videoInfo.textContent = '';
@@ -2295,6 +2495,7 @@
         viewerWs = null;
         viewerWsOpen = false;
         resetDecoder();
+        resetPlaybackSync();
         resetAudioState();
         firstFrameRendered = false;
         setViewerPill('Reconnecting', false, true);
