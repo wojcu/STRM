@@ -1893,17 +1893,36 @@
 
     // Shared A/V timeline: packet timestamps are host performance.now-based
     // microseconds. A stable performance.now timeline (streamTimestamp +
-    // syncBaseOffsetMs + PLAYBACK_DELAY_MS) drives video directly, while audio
+    // syncBaseOffsetMs + playbackDelayMs) drives video directly, while audio
     // schedules against the same timeline through a smoothed mapping into the
     // AudioContext clock.
-    const PLAYBACK_DELAY_MS = 180;
+    //
+    // Each viewer starts with a small playback hold and grows it in 33ms steps
+    // when its own connection cannot keep up. A 5s observation window weights
+    // stalls later in the window more heavily, because early stalls are mostly
+    // startup/keyframe/decode warm-up. Very poor links are caught after 3s
+    // instead of waiting for the full window. The delay is intentionally
+    // up-only for a page session; refreshing the page resets it to 70ms.
+    const PLAYBACK_DELAY_START_MS = 70;
+    const PLAYBACK_DELAY_STEP_MS = 33;
+    const PLAYBACK_DELAY_MAX_MS = 250;
+    const ADAPTIVE_WINDOW_MS = 5000;
+    const ADAPTIVE_EARLY_CHECK_MS = 3000;
+    const ADAPTIVE_EARLY_STALL_RATIO = 0.30;
+    const ADAPTIVE_STALL_RATIO = 0.01;
+    const ADAPTIVE_MIN_SAMPLES = 20;
     const VIDEO_RENDER_LEAD_MS = 8;
+    const VIDEO_STALL_LATE_MS = 25;
     const VIDEO_STALE_DROP_MS = 60;
-    // Must comfortably exceed PLAYBACK_DELAY_MS at 60 fps (~12 frames);
-    // otherwise steady-state arrivals evict frames before their due time.
+    // Must comfortably exceed the maximum adaptive delay at 60 fps (~15
+    // frames at 250ms); otherwise steady-state arrivals evict frames before
+    // their due time.
     const VIDEO_QUEUE_LIMIT = 30;
     const SYNC_SETTLE_MS = 1000;
-    const SYNC_LATE_THRESHOLD_MS = PLAYBACK_DELAY_MS - 20;
+    // Normal latency growth is handled by the adaptive playback delay. Keep
+    // the automatic timeline rebase as a rare safety valve for extreme
+    // lateness beyond the playback ceiling.
+    const SYNC_LATE_THRESHOLD_MS = PLAYBACK_DELAY_MAX_MS;
     const SYNC_REBASE_HOLD_MS = 2000;
     const SYNC_EARLY_THRESHOLD_MS = -400;
     const AUDIO_LATE_DROP_SEC = 0.03;
@@ -1911,6 +1930,17 @@
     const AUDIO_OVERLAP_TOLERANCE_SEC = 0.03;
     const AUDIO_START_LEAD_SEC = 0.015;
     const AUDIO_FADE_IN_SEC = 0.005;
+
+    let playbackDelayMs = PLAYBACK_DELAY_START_MS;
+    const videoFrameIntervals = [];
+    const adaptiveWindow = {
+      active: false,
+      startPerfMs: 0,
+      skipFirstVideo: true,
+      lastVideoTsUs: null,
+      video: { samples: 0, stalls: 0, weightedStalls: 0 },
+      audio: { samples: 0, stalls: 0, weightedStalls: 0 },
+    };
 
     const viewerClientId = (() => {
       const storageKey = 'strm-viewer-client';
@@ -1954,6 +1984,122 @@
       videoQueue = [];
     }
 
+    function newAdaptiveCounters() {
+      return { samples: 0, stalls: 0, weightedStalls: 0 };
+    }
+
+    function resetAdaptiveWindow() {
+      adaptiveWindow.active = false;
+      adaptiveWindow.startPerfMs = 0;
+      adaptiveWindow.skipFirstVideo = true;
+      adaptiveWindow.lastVideoTsUs = null;
+      adaptiveWindow.video = newAdaptiveCounters();
+      adaptiveWindow.audio = newAdaptiveCounters();
+    }
+
+    function beginAdaptiveWindow(now = performance.now()) {
+      adaptiveWindow.active = true;
+      adaptiveWindow.startPerfMs = now;
+      adaptiveWindow.skipFirstVideo = true;
+      adaptiveWindow.lastVideoTsUs = null;
+      adaptiveWindow.video = newAdaptiveCounters();
+      adaptiveWindow.audio = newAdaptiveCounters();
+    }
+
+    function expectedVideoIntervalUs() {
+      if (videoFrameIntervals.length >= 3) {
+        const sorted = [...videoFrameIntervals].sort((a, b) => a - b);
+        return sorted[Math.floor(sorted.length / 2)];
+      }
+      return decoderConfig && decoderConfig.fps > 0
+        ? 1000000 / decoderConfig.fps
+        : 1000000 / 60;
+    }
+
+    function learnVideoFrameIntervalUs(gapUs) {
+      if (!Number.isFinite(gapUs) || gapUs <= 0) return;
+      if (videoFrameIntervals.length < 3) {
+        // Seed the estimate even when the capture source is below the
+        // configured target rate, but ignore obvious stall gaps.
+        if (gapUs <= 200000) videoFrameIntervals.push(gapUs);
+        return;
+      }
+      const expected = expectedVideoIntervalUs();
+      // Only learn cadence-consistent gaps so dropped frames cannot normalize
+      // the estimate upward.
+      if (gapUs > expected * 1.35) return;
+      videoFrameIntervals.push(gapUs);
+      if (videoFrameIntervals.length > 30) videoFrameIntervals.shift();
+    }
+
+    function adaptiveCosineWeight(elapsedMs) {
+      const progress = Math.max(0, Math.min(1, elapsedMs / ADAPTIVE_WINDOW_MS));
+      return 0.5 - 0.5 * Math.cos(Math.PI * progress);
+    }
+
+    function adaptiveTrackers() {
+      return [adaptiveWindow.video, adaptiveWindow.audio];
+    }
+
+    function adaptiveWindowHasEarlyStalls() {
+      return adaptiveTrackers().some((tracker) =>
+        tracker.samples >= ADAPTIVE_MIN_SAMPLES
+        && tracker.stalls / tracker.samples >= ADAPTIVE_EARLY_STALL_RATIO
+      );
+    }
+
+    function adaptiveWindowHasFullStalls() {
+      return adaptiveTrackers().some((tracker) =>
+        tracker.samples >= ADAPTIVE_MIN_SAMPLES
+        && tracker.weightedStalls / tracker.samples >= ADAPTIVE_STALL_RATIO
+      );
+    }
+
+    function bumpAdaptivePlaybackDelay(now) {
+      if (playbackDelayMs >= PLAYBACK_DELAY_MAX_MS) {
+        beginAdaptiveWindow(now);
+        return;
+      }
+      playbackDelayMs = Math.min(PLAYBACK_DELAY_MAX_MS, playbackDelayMs + PLAYBACK_DELAY_STEP_MS);
+      // Existing audio sources remain scheduled on the old timeline. Treat the
+      // next audio packet as a new segment on the enlarged timeline, creating a
+      // controlled short gap rather than moving already-playing nodes.
+      audioScheduledUntil = 0;
+      syncLateSincePerfMs = null;
+      syncLateMinOffsetMs = null;
+      beginAdaptiveWindow(now);
+    }
+
+    function recordAdaptiveSamples(kind, count, stalled, now = performance.now()) {
+      if (!adaptiveWindow.active || paused || document.hidden || count <= 0) return false;
+      if (kind === 'audio' && (audioMuted || !audioCtx || audioCtx.state !== 'running')) return false;
+      const elapsed = Math.max(0, now - adaptiveWindow.startPerfMs);
+      const weightElapsed = Math.min(elapsed, ADAPTIVE_WINDOW_MS);
+      const tracker = kind === 'video' ? adaptiveWindow.video : adaptiveWindow.audio;
+      tracker.samples += count;
+      if (stalled) {
+        tracker.stalls += count;
+        tracker.weightedStalls += count * adaptiveCosineWeight(weightElapsed);
+      }
+      if (elapsed >= ADAPTIVE_WINDOW_MS) {
+        if (adaptiveWindowHasFullStalls() || adaptiveWindowHasEarlyStalls()) {
+          bumpAdaptivePlaybackDelay(now);
+        } else {
+          beginAdaptiveWindow(now);
+        }
+        return true;
+      }
+      if (elapsed >= ADAPTIVE_EARLY_CHECK_MS && adaptiveWindowHasEarlyStalls()) {
+        bumpAdaptivePlaybackDelay(now);
+        return true;
+      }
+      return false;
+    }
+
+    function recordAdaptiveSample(kind, stalled, now = performance.now()) {
+      return recordAdaptiveSamples(kind, 1, stalled, now);
+    }
+
     function resetPlaybackSync() {
       clearVideoQueue();
       if (pendingFrame) {
@@ -1968,6 +2114,9 @@
       syncEarlySincePerfMs = null;
       syncEarlyMaxOffsetMs = null;
       stopScheduledAudio();
+      // Preserve playbackDelayMs across reconnects; only a page refresh resets
+      // the adaptive delay to its 70ms starting value.
+      resetAdaptiveWindow();
     }
 
     function resetDecoder() {
@@ -2155,8 +2304,8 @@
 
     function streamTsToWallClockPerfMs(tsUs) {
       const tsMs = tsUs / 1000;
-      if (syncBaseOffsetMs === null) return performance.now() + PLAYBACK_DELAY_MS;
-      return tsMs + syncBaseOffsetMs + PLAYBACK_DELAY_MS;
+      if (syncBaseOffsetMs === null) return performance.now() + playbackDelayMs;
+      return tsMs + syncBaseOffsetMs + playbackDelayMs;
     }
 
     function streamTsToPresentPerfMs(tsUs) {
@@ -2286,6 +2435,7 @@
       if (!audioConfig || paused) return;
       noteStreamTimestamp(packet.timestampUs);
       if (audioDecoder && audioDecoder.decodeQueueSize > 50) {
+        recordAdaptiveSample('audio', true, performance.now());
         try { audioDecoder.close(); } catch (_) {}
         audioDecoder = null;
       }
@@ -2320,15 +2470,24 @@
         }
         const tsUs = Math.max(0, Math.round(audioData.timestamp));
         const duration = frames / rate;
+        const now = performance.now();
         updateAudioClockOffset();
-        const audibleNowCtx = performance.now() / 1000 + (audioCtxOffsetSec || 0);
+        const audibleNowCtx = now / 1000 + (audioCtxOffsetSec || 0);
         const desiredCtx = audioPerfToContextTime(streamTsToWallClockPerfMs(tsUs));
         let when;
         let segmentStart = false;
-        if (!audioScheduledUntil) {
-          if (desiredCtx + duration < audibleNowCtx - AUDIO_LATE_DROP_SEC) return;
+        let stalled = false;
+        const hadScheduled = audioScheduledUntil > 0;
+        if (!hadScheduled) {
+          if (desiredCtx + duration < audibleNowCtx - AUDIO_LATE_DROP_SEC) {
+            recordAdaptiveSample('audio', true, now);
+            return;
+          }
           when = desiredCtx;
-          if (when < audibleNowCtx + 0.005) when = audibleNowCtx + AUDIO_START_LEAD_SEC;
+          if (when < audibleNowCtx + 0.005) {
+            stalled = desiredCtx < audibleNowCtx - 0.005;
+            when = audibleNowCtx + AUDIO_START_LEAD_SEC;
+          }
           segmentStart = true;
         } else {
           const diff = desiredCtx - audioScheduledUntil;
@@ -2336,16 +2495,24 @@
             // The previous audio segment ended before this packet's slot
             // (for example after a stall): resume at the timeline position,
             // leaving a natural gap instead of shifting the whole clock.
-            if (desiredCtx + duration < audibleNowCtx - AUDIO_LATE_DROP_SEC) return;
+            if (desiredCtx + duration < audibleNowCtx - AUDIO_LATE_DROP_SEC) {
+              recordAdaptiveSample('audio', true, now);
+              return;
+            }
             when = desiredCtx;
+            stalled = true;
             if (when < audibleNowCtx + 0.005) when = audibleNowCtx + AUDIO_START_LEAD_SEC;
             segmentStart = true;
           } else if (diff < -AUDIO_OVERLAP_TOLERANCE_SEC) {
-            if (desiredCtx + duration < audibleNowCtx - AUDIO_LATE_DROP_SEC) return;
+            if (desiredCtx + duration < audibleNowCtx - AUDIO_LATE_DROP_SEC) {
+              recordAdaptiveSample('audio', true, now);
+              return;
+            }
             if (diff < -0.08) {
               stopScheduledAudio();
               when = Math.max(desiredCtx, audibleNowCtx + AUDIO_START_LEAD_SEC);
               segmentStart = true;
+              stalled = true;
             } else {
               when = audioScheduledUntil;
             }
@@ -2372,6 +2539,7 @@
         audioSources.add(source);
         source.start(when);
         audioScheduledUntil = when + duration;
+        recordAdaptiveSample('audio', stalled, now);
       } catch (error) {
         console.warn('STRM audio playback failed:', error);
       } finally {
@@ -2425,7 +2593,9 @@
       updateMediaInfo();
       framesRendered = 0;
       fpsWindowStart = performance.now();
+      videoFrameIntervals.length = 0;
       resetDecoder();
+      resetAdaptiveWindow();
       // When already displaying a frame, keep showing it until the first
       // frame from the new configuration arrives (seamless live switch).
       if (!firstFrameRendered) {
@@ -2477,7 +2647,11 @@
       }
     }
 
-    function drawVideoFrame(current) {
+    function recordAdaptiveVideoMissing(count, now) {
+      return recordAdaptiveSamples('video', count, true, now);
+    }
+
+    function drawVideoFrame(current, stalled, observedAt, timestampUs) {
       if (decoderConfig && (canvas.width !== decoderConfig.width || canvas.height !== decoderConfig.height)) {
         canvas.width = decoderConfig.width;
         canvas.height = decoderConfig.height;
@@ -2491,6 +2665,39 @@
       if (lastStatus && lastStatus.live) hideOverlay();
       updateFps();
       if (fpsEstimate > 0) smallStatus.textContent = fpsEstimate + ' fps decoded';
+      const now = Number.isFinite(observedAt) ? observedAt : performance.now();
+      if (!adaptiveWindow.active) {
+        // Do not charge initial sync calibration, cached-GOP replay, or
+        // join-time decoder jitter to the connection. The weighted window
+        // starts once the timeline has settled.
+        if (syncBaseOffsetMs === null || now < syncLockedAtPerfMs) return;
+        beginAdaptiveWindow(now);
+      }
+      if (adaptiveWindow.skipFirstVideo) {
+        adaptiveWindow.skipFirstVideo = false;
+        adaptiveWindow.lastVideoTsUs = Number.isFinite(timestampUs) ? timestampUs : null;
+        return;
+      }
+      if (Number.isFinite(timestampUs)) {
+        const lastTs = adaptiveWindow.lastVideoTsUs;
+        if (lastTs !== null && timestampUs > lastTs) {
+          const gapUs = timestampUs - lastTs;
+          const expectedUs = expectedVideoIntervalUs();
+          if (videoFrameIntervals.length >= 3 && gapUs > expectedUs * 1.6) {
+            const missing = Math.max(0, Math.round(gapUs / expectedUs) - 1);
+            if (missing > 0 && recordAdaptiveVideoMissing(missing, now)) {
+              // Accounting the gap bumped/reset the window; this drawn frame
+              // is the starting point for the next window.
+              adaptiveWindow.skipFirstVideo = false;
+              adaptiveWindow.lastVideoTsUs = timestampUs;
+              return;
+            }
+          }
+          learnVideoFrameIntervalUs(gapUs);
+        }
+        adaptiveWindow.lastVideoTsUs = timestampUs;
+      }
+      recordAdaptiveSample('video', !!stalled, now);
     }
 
     function renderTick() {
@@ -2499,6 +2706,8 @@
       const now = performance.now();
       const dueThreshold = now + VIDEO_RENDER_LEAD_MS;
       let selected = null;
+      let selectedDue = 0;
+      let selectedTs = null;
       while (videoQueue.length) {
         const frame = videoQueue[0];
         const computedDue = streamTsToPresentPerfMs(frame.timestamp);
@@ -2514,11 +2723,15 @@
             try { selected.close(); } catch (_) {}
           }
           selected = frame;
+          selectedDue = due;
+          selectedTs = frame.timestamp;
         } else {
           break;
         }
       }
-      if (selected) drawVideoFrame(selected);
+      if (selected) {
+        drawVideoFrame(selected, selectedDue < now - VIDEO_STALL_LATE_MS, now, selectedTs);
+      }
       if (videoQueue.length && !paused) {
         rafId = requestAnimationFrame(renderTick);
       }
@@ -2551,6 +2764,7 @@
         return;
       }
       paused = next;
+      resetAdaptiveWindow();
       if (paused) {
         clearVideoQueue();
         stopScheduledAudio();
@@ -2686,6 +2900,7 @@
         viewerWsOpen = true;
         reconnectAttempt = 0;
         firstFrameRendered = false;
+        resetAdaptiveWindow();
         setViewerPill('Connecting', false, true);
         showOverlay('Connected', 'Waiting for stream…', true);
         updatePlayButton();
@@ -2793,6 +3008,10 @@
       if (!viewerWsOpen) connectViewer(true);
     });
     document.addEventListener('visibilitychange', () => {
+      // rAF and render callbacks pause while hidden; start a fresh
+      // observation window when the viewer becomes visible again instead of
+      // charging hidden-tab time to the connection.
+      resetAdaptiveWindow();
       if (!document.hidden && !viewerWsOpen) connectViewer(true);
     });
 

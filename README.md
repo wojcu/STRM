@@ -50,12 +50,20 @@ The static host/viewer page is available at
 * **A/V synchronization**: host video frames and audio buffers are stamped from
   one shared `performance.now()`-based clock; audio sample count is kept aligned
   with that clock. Viewers derive a stable playback timeline from stream
-  timestamps plus a jitter buffer. Video renders directly on the smooth
-  `performance.now` timeline while audio maps the same timeline into a
-  sample-rate-matched `AudioContext` through a smoothed clock offset. Brief
-  network stalls are absorbed by dropping late media rather than rebasing the
-  timeline; only sustained latency changes re-anchor playback. The same timeline
-  is kept across live reconfiguration and pause/resume.
+  timestamps plus a per-viewer adaptive playback delay. Each viewer starts at a
+  70ms hold and raises it independently in 33ms steps (up to 250ms) when its
+  own connection needs more jitter slack. After the initial one-second sync
+  settle, stalls are evaluated in 5-second windows with a cosine time weight so
+  early stalls count much less than late stalls; a clearly poor link (30%
+  stalls in the first 3 seconds) raises the delay early instead of waiting for
+  the full window. The delay is up-only for a page session, so refreshing the
+  viewer resets it to 70ms. Video
+  renders directly on the smooth `performance.now` timeline while audio maps the
+  same timeline into a sample-rate-matched `AudioContext` through a smoothed
+  clock offset. Brief network stalls are absorbed by dropping late media rather
+  than rebasing the timeline; only sustained latency beyond the playback
+  ceiling re-anchors playback. The same timeline is kept across live
+  reconfiguration and pause/resume.
 * **Server relay**: a small Rust (axum/tokio) server authenticates the single host
   connection with the generated token, fans out H.264 frames and Opus audio packets
   over WebSocket to all viewers, caches the latest video/audio config and GOP so
