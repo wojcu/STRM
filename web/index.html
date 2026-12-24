@@ -253,7 +253,18 @@
     color: #e2e8f0;
   }
   .btn.icon { padding: 7px 11px; font-size: 12px; background: rgba(12, 16, 24, 0.78); border-color: rgba(255, 255, 255, 0.14); color: #e2e8f0; }
+  .hud-status { display: flex; align-items: center; gap: 8px; min-height: 18px; }
   #viewer-status-small { color: var(--muted); font-size: 12px; }
+  .delay-dot {
+    width: 10px;
+    height: 10px;
+    flex: 0 0 auto;
+    border-radius: 50%;
+    background: hsl(120, 78%, 52%);
+    box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.35), 0 0 0 3px rgba(255, 255, 255, 0.14);
+    cursor: help;
+    transition: background-color 0.25s ease;
+  }
   .player-controls {
     display: flex;
     align-items: center;
@@ -390,7 +401,10 @@
       </div>
     </div>
     <div class="hud hud-bottom">
-      <span id="viewer-status-small" class="hud-meta"></span>
+      <div class="hud-status">
+        <span id="viewer-delay-dot" class="delay-dot" title="Playback delay: 70 ms" aria-label="Playback delay: 70 ms" role="img"></span>
+        <span id="viewer-status-small" class="hud-meta"></span>
+      </div>
       <div class="player-controls" role="group" aria-label="Playback controls">
         <button id="viewer-play" class="btn icon player-btn" type="button" title="Play stream" aria-label="Play stream" disabled>
           <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
@@ -1854,6 +1868,7 @@
     const videoInfo = $('#viewer-video-info');
     const viewerCountEl = $('#viewer-count');
     const smallStatus = $('#viewer-status-small');
+    const delayDot = $('#viewer-delay-dot');
     const playButton = $('#viewer-play');
     const audioControls = $('#viewer-audio-controls');
     const audioButton = $('#viewer-audio');
@@ -2063,12 +2078,25 @@
       );
     }
 
+    function updateDelayIndicator() {
+      const ratio = Math.max(0, Math.min(1,
+        (playbackDelayMs - PLAYBACK_DELAY_START_MS)
+          / (PLAYBACK_DELAY_MAX_MS - PLAYBACK_DELAY_START_MS)));
+      const hue = Math.round(120 * (1 - ratio));
+      const label = 'Playback delay: ' + playbackDelayMs + ' ms';
+      delayDot.style.backgroundColor = 'hsl(' + hue + ', 78%, 52%)';
+      delayDot.title = label;
+      delayDot.setAttribute('aria-label', label);
+      delayDot.dataset.delayMs = String(playbackDelayMs);
+    }
+
     function bumpAdaptivePlaybackDelay(now) {
       if (playbackDelayMs >= PLAYBACK_DELAY_MAX_MS) {
         beginAdaptiveWindow(now);
         return;
       }
       playbackDelayMs = Math.min(PLAYBACK_DELAY_MAX_MS, playbackDelayMs + PLAYBACK_DELAY_STEP_MS);
+      updateDelayIndicator();
       // Existing audio sources remain scheduled on the old timeline. Treat the
       // next audio packet as a new segment on the enlarged timeline, creating a
       // controlled short gap rather than moving already-playing nodes.
@@ -3089,6 +3117,7 @@
 
     updatePlayButton();
     updateAudioButton();
+    updateDelayIndicator();
     connectViewer(false);
   }
 })();

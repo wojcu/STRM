@@ -76,9 +76,10 @@ The static host/viewer page is available at
   their shared-timeline presentation time, and paints them to a canvas. Audio is
   decoded with WebCodecs `AudioDecoder` and scheduled via Web Audio on the same
   timeline. Viewers start muted; the bottom playback bar provides play/pause,
-  mute and a volume slider, plus fullscreen. No external JS/CSS/fonts are used.
-  Viewers automatically reconnect with backoff and recover from the cached
-  GOP/keyframe.
+  mute and a volume slider, plus fullscreen. A small bottom-left dot shows the
+  current adaptive delay, shifting from green at 70ms to red at 250ms with the
+  exact value on hover. No external JS/CSS/fonts are used. Viewers automatically
+  reconnect with backoff and recover from the cached GOP/keyframe.
 * The host and viewer UI is a single self-contained page: `web/index.html`. The
   server serves it at `/` (embedded in the binary), and the same file can be hosted
   anywhere else statically, including the GitHub Pages copy at
