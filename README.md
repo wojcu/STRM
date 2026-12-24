@@ -56,8 +56,11 @@ The static host/viewer page is available at
   settle, stalls are evaluated in 5-second windows with a cosine time weight so
   early stalls count much less than late stalls; a clearly poor link (30%
   stalls in the first 3 seconds) raises the delay early instead of waiting for
-  the full window. The delay is up-only for a page session, so refreshing the
-  viewer resets it to 70ms. Video
+  the full window. Stall accounting is based on frames missing their
+  presentation deadline, including late-dropped frames, not on gaps in the
+  source's frame cadence, so lower-fps sources and host-side capture/decode
+  jitter do not inflate the viewer's delay. The delay is up-only for a page
+  session, so refreshing the viewer resets it to 70ms. Video
   renders directly on the smooth `performance.now` timeline while audio maps the
   same timeline into a sample-rate-matched `AudioContext` through a smoothed
   clock offset. Brief network stalls are absorbed by dropping late media rather

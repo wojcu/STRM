@@ -1954,12 +1954,9 @@
     const AUDIO_FADE_IN_SEC = 0.005;
 
     let playbackDelayMs = PLAYBACK_DELAY_START_MS;
-    const videoFrameIntervals = [];
     const adaptiveWindow = {
       active: false,
       startPerfMs: 0,
-      skipFirstVideo: true,
-      lastVideoTsUs: null,
       video: { samples: 0, stalls: 0, weightedStalls: 0 },
       audio: { samples: 0, stalls: 0, weightedStalls: 0 },
     };
@@ -2014,8 +2011,6 @@
     function resetAdaptiveWindow() {
       adaptiveWindow.active = false;
       adaptiveWindow.startPerfMs = 0;
-      adaptiveWindow.skipFirstVideo = true;
-      adaptiveWindow.lastVideoTsUs = null;
       adaptiveWindow.video = newAdaptiveCounters();
       adaptiveWindow.audio = newAdaptiveCounters();
     }
@@ -2023,36 +2018,8 @@
     function beginAdaptiveWindow(now = performance.now()) {
       adaptiveWindow.active = true;
       adaptiveWindow.startPerfMs = now;
-      adaptiveWindow.skipFirstVideo = true;
-      adaptiveWindow.lastVideoTsUs = null;
       adaptiveWindow.video = newAdaptiveCounters();
       adaptiveWindow.audio = newAdaptiveCounters();
-    }
-
-    function expectedVideoIntervalUs() {
-      if (videoFrameIntervals.length >= 3) {
-        const sorted = [...videoFrameIntervals].sort((a, b) => a - b);
-        return sorted[Math.floor(sorted.length / 2)];
-      }
-      return decoderConfig && decoderConfig.fps > 0
-        ? 1000000 / decoderConfig.fps
-        : 1000000 / 60;
-    }
-
-    function learnVideoFrameIntervalUs(gapUs) {
-      if (!Number.isFinite(gapUs) || gapUs <= 0) return;
-      if (videoFrameIntervals.length < 3) {
-        // Seed the estimate even when the capture source is below the
-        // configured target rate, but ignore obvious stall gaps.
-        if (gapUs <= 200000) videoFrameIntervals.push(gapUs);
-        return;
-      }
-      const expected = expectedVideoIntervalUs();
-      // Only learn cadence-consistent gaps so dropped frames cannot normalize
-      // the estimate upward.
-      if (gapUs > expected * 1.35) return;
-      videoFrameIntervals.push(gapUs);
-      if (videoFrameIntervals.length > 30) videoFrameIntervals.shift();
     }
 
     function adaptiveCosineWeight(elapsedMs) {
@@ -2106,16 +2073,16 @@
       beginAdaptiveWindow(now);
     }
 
-    function recordAdaptiveSamples(kind, count, stalled, now = performance.now()) {
-      if (!adaptiveWindow.active || paused || document.hidden || count <= 0) return false;
+    function recordAdaptiveSample(kind, stalled, now = performance.now()) {
+      if (!adaptiveWindow.active || paused || document.hidden) return false;
       if (kind === 'audio' && (audioMuted || !audioCtx || audioCtx.state !== 'running')) return false;
       const elapsed = Math.max(0, now - adaptiveWindow.startPerfMs);
       const weightElapsed = Math.min(elapsed, ADAPTIVE_WINDOW_MS);
       const tracker = kind === 'video' ? adaptiveWindow.video : adaptiveWindow.audio;
-      tracker.samples += count;
+      tracker.samples += 1;
       if (stalled) {
-        tracker.stalls += count;
-        tracker.weightedStalls += count * adaptiveCosineWeight(weightElapsed);
+        tracker.stalls += 1;
+        tracker.weightedStalls += adaptiveCosineWeight(weightElapsed);
       }
       if (elapsed >= ADAPTIVE_WINDOW_MS) {
         if (adaptiveWindowHasFullStalls() || adaptiveWindowHasEarlyStalls()) {
@@ -2130,10 +2097,6 @@
         return true;
       }
       return false;
-    }
-
-    function recordAdaptiveSample(kind, stalled, now = performance.now()) {
-      return recordAdaptiveSamples(kind, 1, stalled, now);
     }
 
     function resetPlaybackSync() {
@@ -2629,7 +2592,6 @@
       updateMediaInfo();
       framesRendered = 0;
       fpsWindowStart = performance.now();
-      videoFrameIntervals.length = 0;
       resetDecoder();
       resetAdaptiveWindow();
       // When already displaying a frame, keep showing it until the first
@@ -2683,11 +2645,7 @@
       }
     }
 
-    function recordAdaptiveVideoMissing(count, now) {
-      return recordAdaptiveSamples('video', count, true, now);
-    }
-
-    function drawVideoFrame(current, stalled, observedAt, timestampUs) {
+    function drawVideoFrame(current, stalled, observedAt) {
       if (decoderConfig && (canvas.width !== decoderConfig.width || canvas.height !== decoderConfig.height)) {
         canvas.width = decoderConfig.width;
         canvas.height = decoderConfig.height;
@@ -2708,31 +2666,12 @@
         // starts once the timeline has settled.
         if (syncBaseOffsetMs === null || now < syncLockedAtPerfMs) return;
         beginAdaptiveWindow(now);
-      }
-      if (adaptiveWindow.skipFirstVideo) {
-        adaptiveWindow.skipFirstVideo = false;
-        adaptiveWindow.lastVideoTsUs = Number.isFinite(timestampUs) ? timestampUs : null;
         return;
       }
-      if (Number.isFinite(timestampUs)) {
-        const lastTs = adaptiveWindow.lastVideoTsUs;
-        if (lastTs !== null && timestampUs > lastTs) {
-          const gapUs = timestampUs - lastTs;
-          const expectedUs = expectedVideoIntervalUs();
-          if (videoFrameIntervals.length >= 3 && gapUs > expectedUs * 1.6) {
-            const missing = Math.max(0, Math.round(gapUs / expectedUs) - 1);
-            if (missing > 0 && recordAdaptiveVideoMissing(missing, now)) {
-              // Accounting the gap bumped/reset the window; this drawn frame
-              // is the starting point for the next window.
-              adaptiveWindow.skipFirstVideo = false;
-              adaptiveWindow.lastVideoTsUs = timestampUs;
-              return;
-            }
-          }
-          learnVideoFrameIntervalUs(gapUs);
-        }
-        adaptiveWindow.lastVideoTsUs = timestampUs;
-      }
+      // Count only frames that miss their presentation deadline. Gaps between
+      // drawn timestamps are intentionally not counted: the renderer may drop
+      // an on-time frame to stay aligned with the next frame, and host-side
+      // cadence changes are not viewer connection stalls.
       recordAdaptiveSample('video', !!stalled, now);
     }
 
@@ -2743,7 +2682,6 @@
       const dueThreshold = now + VIDEO_RENDER_LEAD_MS;
       let selected = null;
       let selectedDue = 0;
-      let selectedTs = null;
       while (videoQueue.length) {
         const frame = videoQueue[0];
         const computedDue = streamTsToPresentPerfMs(frame.timestamp);
@@ -2752,21 +2690,27 @@
           videoQueue.shift();
           if (due < now - VIDEO_STALE_DROP_MS) {
             // Cached GOP / backlog frame well behind the playback clock.
+            recordAdaptiveSample('video', true, now);
             try { frame.close(); } catch (_) {}
             continue;
           }
           if (selected) {
+            // The newer frame is also due now; keep it to stay on the live
+            // timeline. Only count the discarded frame if it actually missed
+            // its deadline, not when it was merely an on-time catch-up drop.
+            if (selectedDue < now - VIDEO_STALL_LATE_MS) {
+              recordAdaptiveSample('video', true, now);
+            }
             try { selected.close(); } catch (_) {}
           }
           selected = frame;
           selectedDue = due;
-          selectedTs = frame.timestamp;
         } else {
           break;
         }
       }
       if (selected) {
-        drawVideoFrame(selected, selectedDue < now - VIDEO_STALL_LATE_MS, now, selectedTs);
+        drawVideoFrame(selected, selectedDue < now - VIDEO_STALL_LATE_MS, now);
       }
       if (videoQueue.length && !paused) {
         rafId = requestAnimationFrame(renderTick);
