@@ -26,6 +26,7 @@ const MAX_WS_MESSAGE: usize = 32 * 1024 * 1024;
 
 pub struct AppState {
     pub host_token: String,
+    pub viewer_token: String,
     pub hub: Arc<Hub>,
 }
 
@@ -48,6 +49,11 @@ struct Cli {
     #[arg(long)]
     token: Option<String>,
 
+    /// Require viewers to pass this token as the `viewer_token` query parameter
+    /// (default: no viewer token required)
+    #[arg(long)]
+    viewer_token: Option<String>,
+
     /// TLS certificate chain in PEM format; enables HTTPS and WSS
     #[arg(long, value_name = "FILE", requires = "tls_key")]
     tls_cert: Option<PathBuf>,
@@ -68,9 +74,10 @@ struct Cli {
 }
 
 impl AppState {
-    fn new(host_token: String) -> Self {
+    fn new(host_token: String, viewer_token: String) -> Self {
         Self {
             host_token,
+            viewer_token,
             hub: Arc::new(Hub::new()),
         }
     }
@@ -87,6 +94,13 @@ fn tokens_match(a: &str, b: &str) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+fn viewer_token_valid(state: &AppState, params: &HashMap<String, String>) -> bool {
+    state.viewer_token.is_empty()
+        || params
+            .get("viewer_token")
+            .is_some_and(|token| tokens_match(token, &state.viewer_token))
 }
 
 fn sanitize_viewer_key(raw: Option<&String>) -> Option<String> {
@@ -126,6 +140,21 @@ async fn api_status(State(state): State<Arc<AppState>>) -> Response {
     response
 }
 
+async fn api_viewer_auth(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let mut response = if viewer_token_valid(&state, &params) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (StatusCode::UNAUTHORIZED, "invalid viewer token").into_response()
+    };
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
@@ -138,7 +167,12 @@ async fn ws_handler(
             }
             Role::Host
         }
-        None => Role::Viewer,
+        None => {
+            if !viewer_token_valid(&state, &params) {
+                return (StatusCode::UNAUTHORIZED, "invalid viewer token").into_response();
+            }
+            Role::Viewer
+        }
     };
     let viewer_key = if role == Role::Viewer {
         sanitize_viewer_key(params.get("client"))
@@ -240,6 +274,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/", get(index))
         .route("/index.html", get(index))
         .route("/api/status", get(api_status))
+        .route("/api/viewer-auth", get(api_viewer_auth))
         .route("/ws", get(ws_handler))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -297,6 +332,14 @@ async fn main() {
         }
         None => uuid::Uuid::new_v4().simple().to_string(),
     };
+    let viewer_token = match cli.viewer_token.as_deref() {
+        Some(token) if !token.trim().is_empty() => token.trim().to_string(),
+        Some(_) => {
+            eprintln!("error: --viewer-token must not be empty");
+            std::process::exit(2);
+        }
+        None => String::new(),
+    };
 
     let addr = match (cli.host.as_str(), cli.port).to_socket_addrs() {
         Ok(mut addrs) => match addrs.next() {
@@ -343,21 +386,29 @@ async fn main() {
         _ => None,
     };
 
-    let state = Arc::new(AppState::new(host_token));
+    let state = Arc::new(AppState::new(host_token, viewer_token));
     let app = build_router(state.clone());
 
     let public_url = resolve_public_url(&cli, scheme, addr);
     let page_url = resolve_page_url(&cli, &public_url);
     let encoded_server = percent_encode(&public_url);
+    let viewer_query = if state.viewer_token.is_empty() {
+        String::new()
+    } else {
+        format!("&viewer_token={}", percent_encode(&state.viewer_token))
+    };
     println!("STRM listening on {scheme}://{addr}");
     println!("Host token: {}", state.host_token);
+    if !state.viewer_token.is_empty() {
+        println!("Viewer token: {}", state.viewer_token);
+    }
     println!(
-        "Host URL: {page_url}/?server={encoded_server}&token={}",
+        "Host URL: {page_url}/?server={encoded_server}&token={}{viewer_query}",
         state.host_token
     );
-    println!("Viewer URL: {page_url}/?server={encoded_server}");
+    println!("Viewer URL: {page_url}/?server={encoded_server}{viewer_query}");
     println!(
-        "Static page: {page_url}/ (can be hosted externally; pass ?server=<server-url>&token=<host-token>)"
+        "Static page: {page_url}/ (can be hosted externally; pass ?server=<server-url>&token=<host-token> and optionally &viewer_token=<viewer-token>)"
     );
 
     let handle = axum_server::Handle::new();
@@ -414,6 +465,7 @@ mod tests {
 
     async fn start_server(
         token: &str,
+        viewer_token: &str,
     ) -> (
         SocketAddr,
         axum_server::Handle<SocketAddr>,
@@ -422,7 +474,10 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = build_router(Arc::new(AppState::new(token.to_string())));
+        let app = build_router(Arc::new(AppState::new(
+            token.to_string(),
+            viewer_token.to_string(),
+        )));
         let handle = axum_server::Handle::<SocketAddr>::new();
         let server = axum_server::from_tcp(listener)
             .unwrap()
@@ -496,7 +551,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn server_relays_stream_tracks_viewers_and_handles_auth() {
-        let (addr, handle, join) = start_server("secret-token").await;
+        let (addr, handle, join) = start_server("secret-token", "").await;
 
         // HTTP: page and public status are served.
         let http = tokio::task::spawn_blocking(move || {
@@ -629,6 +684,71 @@ mod tests {
 
         drop(viewer1b);
         drop(viewer2);
+        handle.shutdown();
+        let _ = join.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn viewer_token_is_required_when_configured() {
+        let (addr, handle, join) = start_server("host-secret", "viewer-secret").await;
+
+        let auth = tokio::task::spawn_blocking(move || {
+            fn get(addr: SocketAddr, path: &str) -> u16 {
+                use std::io::{Read, Write};
+                let mut stream = std::net::TcpStream::connect(addr).unwrap();
+                write!(
+                    stream,
+                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let mut buf = String::new();
+                stream.read_to_string(&mut buf).unwrap();
+                buf.lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .and_then(|code| code.parse().ok())
+                    .unwrap_or(0)
+            }
+            (
+                get(addr, "/api/viewer-auth"),
+                get(addr, "/api/viewer-auth?viewer_token=wrong"),
+                get(addr, "/api/viewer-auth?viewer_token=viewer-secret"),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(auth, (401, 401, 204));
+
+        // Viewers without the correct token are rejected before upgrade.
+        for path in [
+            "/ws",
+            "/ws?client=tab1",
+            "/ws?client=tab1&viewer_token=wrong",
+        ] {
+            let error = connect_async(format!("ws://{addr}{path}"))
+                .await
+                .unwrap_err();
+            match error {
+                tokio_tungstenite::tungstenite::Error::Http(response) => {
+                    assert_eq!(response.status(), 401, "{path}");
+                }
+                other => panic!("expected HTTP 401 for {path}, got {other:?}"),
+            }
+        }
+
+        // Host authentication is independent of the viewer token.
+        let mut host = connect(addr, "/ws?token=host-secret").await;
+        let status = next_status(&mut host).await;
+        assert_eq!(status["host_connected"], true);
+
+        // A viewer with the configured token can connect.
+        let mut viewer = connect(addr, "/ws?client=tab1&viewer_token=viewer-secret").await;
+        let status = next_status(&mut viewer).await;
+        assert_eq!(status["viewer_count"], 1);
+        assert_eq!(status["host_connected"], true);
+
+        drop(viewer);
+        drop(host);
         handle.shutdown();
         let _ = join.await;
     }
