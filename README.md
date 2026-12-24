@@ -37,13 +37,19 @@ The static host/viewer page is available at
   when the host tab is switched to the background (hidden tabs pause
   `requestAnimationFrame`/video-frame callbacks). Browsers without
   `MediaStreamTrackProcessor` fall back to preview-driven frame callbacks.
+* **Host audio** uses the audio track returned by `getDisplayMedia()` (enable
+  “Share audio” in the browser picker when offered for the selected source).
+  It is encoded to Opus with WebCodecs `AudioEncoder` and relayed as independent
+  packets. Microphone capture is not implemented.
 * **Server relay**: a small Rust (axum/tokio) server authenticates the single host
-  connection with the generated token, fans out H.264 chunks over WebSocket to all
-  viewers, caches the latest config and GOP so late joiners start immediately, and
-  tracks viewer count and connection state.
+  connection with the generated token, fans out H.264 frames and Opus audio packets
+  over WebSocket to all viewers, caches the latest video/audio config and GOP so
+  late joiners start immediately, and tracks viewer count and connection state.
 * **Viewer playback** uses WebCodecs `VideoDecoder` and paints frames to a canvas.
-  No external JS/CSS/fonts are used. Viewers automatically reconnect with backoff
-  and recover from the cached GOP/keyframe.
+  Audio is decoded with WebCodecs `AudioDecoder` and played via Web Audio.
+  Viewers start muted and can enable sound with the **Unmute** button in the
+  viewer HUD. No external JS/CSS/fonts are used. Viewers automatically reconnect
+  with backoff and recover from the cached GOP/keyframe.
 * The host and viewer UI is a single self-contained page: `web/index.html`. The
   server serves it at `/` (embedded in the binary), and the same file can be hosted
   anywhere else statically, including the GitHub Pages copy at
@@ -92,6 +98,9 @@ CLI options:
 
 * A recent Chromium-based browser (Chrome/Edge), Safari 16.4+, or Firefox with
   WebCodecs support for both the host (`VideoEncoder`) and viewer (`VideoDecoder`).
+  Audio streaming additionally requires WebCodecs `AudioEncoder`/`AudioDecoder`
+  (Opus) support and an audio track from the capture picker; browsers or sources
+  that do not provide one stream video only.
   Keeping the host stream alive while its tab is hidden requires
   `MediaStreamTrackProcessor` (available in Chromium-based browsers); elsewhere
   the host page falls back to visible-tab frame callbacks.
@@ -169,10 +178,12 @@ WebSocket endpoint: `/ws`
 * `/ws?token=<host-token>` — single host publisher. Invalid tokens receive HTTP
   401 before upgrade. A new host connection replaces any previous host.
 * Server → all: JSON text status messages
-  `{"type":"status","live":bool,"width":w,"height":h,"fps":f,"viewer_count":n,"host_connected":bool}`.
+  `{"type":"status","live":bool,"width":w,"height":h,"fps":f,"audio":bool,"viewer_count":n,"host_connected":bool}`.
 * Host → server → viewers: binary messages, big-endian:
   * Config (type `1`): `[1][u32 width][u32 height][u32 fps][u32 avcC_len][avcC bytes]`
   * Frame (type `2`): `[2][u8 flags (bit0 = keyframe)][u64 timestamp_us][u32 data_len][AVCC bytes]`
+  * Audio config (type `3`): `[3][u32 sample_rate][u32 channels][u32 description_len][description bytes]`
+  * Audio packet (type `4`): `[4][u64 timestamp_us][u32 data_len][Opus bytes]`
 * Host text `{"type":"stop"}` clears the live stream while keeping the host
   connected; host disconnect also clears it.
 * HTTP: `GET /` and `GET /index.html` serve the page; `GET /api/status` returns

@@ -1,6 +1,6 @@
 //! Binary wire protocol shared by the host page, the server, and viewer pages.
 //!
-//! Both message types are big-endian and carry the exact same layout from host
+//! All message types are big-endian and carry the exact same layout from host
 //! to server and from server to viewers, so the server can relay host messages
 //! without re-encoding them:
 //!
@@ -10,15 +10,27 @@
 //! Frame (type 2):
 //!   [u8 type = 2][u8 flags (bit 0 = keyframe)][u64 timestamp_us][u32 data_len][AVCC bytes]
 //!
+//! Audio config (type 3):
+//!   [u8 type = 3][u32 sample_rate][u32 channels][u32 description_len][description bytes]
+//!
+//! Audio frame (type 4):
+//!   [u8 type = 4][u64 timestamp_us][u32 data_len][Opus bytes]
+//!
 //! Keep these layouts in sync with `web/index.html`.
 
 pub const MSG_CONFIG: u8 = 1;
 pub const MSG_FRAME: u8 = 2;
+pub const MSG_AUDIO_CONFIG: u8 = 3;
+pub const MSG_AUDIO: u8 = 4;
 
 /// type(1) + width(4) + height(4) + fps(4) + avcc_len(4)
 pub const CONFIG_HEADER_LEN: usize = 17;
 /// type(1) + flags(1) + timestamp(8) + data_len(4)
 pub const FRAME_HEADER_LEN: usize = 14;
+/// type(1) + sample_rate(4) + channels(4) + description_len(4)
+pub const AUDIO_CONFIG_HEADER_LEN: usize = 13;
+/// type(1) + timestamp(8) + data_len(4)
+pub const AUDIO_HEADER_LEN: usize = 13;
 
 pub const FLAG_KEYFRAME: u8 = 1;
 
@@ -27,6 +39,10 @@ pub const MAX_HEIGHT: u32 = 16_384;
 pub const MAX_FPS: u32 = 240;
 pub const MAX_AVCC_LEN: usize = 16 * 1024;
 pub const MAX_FRAME_DATA_LEN: usize = 16 * 1024 * 1024;
+pub const MAX_AUDIO_SAMPLE_RATE: u32 = 192_000;
+pub const MAX_AUDIO_CHANNELS: u32 = 8;
+pub const MAX_AUDIO_CONFIG_LEN: usize = 4096;
+pub const MAX_AUDIO_DATA_LEN: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConfigHeader {
@@ -39,6 +55,19 @@ pub struct ConfigHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameHeader {
     pub keyframe: bool,
+    pub timestamp_us: u64,
+    pub data_len: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioConfigHeader {
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub description_len: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioHeader {
     pub timestamp_us: u64,
     pub data_len: usize,
 }
@@ -128,6 +157,57 @@ pub fn parse_frame_message(data: &[u8]) -> Result<FrameHeader, &'static str> {
     })
 }
 
+/// Parse and validate an audio config message produced by the host encoder.
+pub fn parse_audio_config_message(data: &[u8]) -> Result<AudioConfigHeader, &'static str> {
+    if data.len() < AUDIO_CONFIG_HEADER_LEN {
+        return Err("audio config message too short");
+    }
+    if data[0] != MSG_AUDIO_CONFIG {
+        return Err("not an audio config message");
+    }
+    let sample_rate = read_u32(data, 1);
+    let channels = read_u32(data, 5);
+    let description_len = read_u32(data, 9) as usize;
+    if sample_rate == 0 || sample_rate > MAX_AUDIO_SAMPLE_RATE {
+        return Err("invalid audio sample rate in config");
+    }
+    if !(1..=MAX_AUDIO_CHANNELS).contains(&channels) {
+        return Err("invalid audio channel count in config");
+    }
+    if description_len > MAX_AUDIO_CONFIG_LEN
+        || data.len() != AUDIO_CONFIG_HEADER_LEN + description_len
+    {
+        return Err("audio config length mismatch");
+    }
+    Ok(AudioConfigHeader {
+        sample_rate,
+        channels,
+        description_len,
+    })
+}
+
+/// Parse and validate an encoded audio message produced by the host encoder.
+pub fn parse_audio_message(data: &[u8]) -> Result<AudioHeader, &'static str> {
+    if data.len() < AUDIO_HEADER_LEN {
+        return Err("audio message too short");
+    }
+    if data[0] != MSG_AUDIO {
+        return Err("not an audio message");
+    }
+    let timestamp_us = read_u64(data, 1);
+    let data_len = read_u32(data, 9) as usize;
+    if data_len == 0 || data_len > MAX_AUDIO_DATA_LEN {
+        return Err("invalid audio payload length");
+    }
+    if data.len() != AUDIO_HEADER_LEN + data_len {
+        return Err("audio message length mismatch");
+    }
+    Ok(AudioHeader {
+        timestamp_us,
+        data_len,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +254,57 @@ mod tests {
         assert!(hdr.keyframe);
         assert_eq!(hdr.timestamp_us, 123_456);
         assert_eq!(hdr.data_len, 4);
+    }
+
+    fn audio_config(sample_rate: u32, channels: u32, description: &[u8]) -> BytesMut {
+        let mut b = BytesMut::new();
+        b.put_u8(MSG_AUDIO_CONFIG);
+        b.put_u32(sample_rate);
+        b.put_u32(channels);
+        b.put_u32(description.len() as u32);
+        b.put_slice(description);
+        b
+    }
+
+    fn audio_frame(ts: u64, payload: &[u8]) -> BytesMut {
+        let mut b = BytesMut::new();
+        b.put_u8(MSG_AUDIO);
+        b.put_u64(ts);
+        b.put_u32(payload.len() as u32);
+        b.put_slice(payload);
+        b
+    }
+
+    #[test]
+    fn parses_valid_audio_messages() {
+        let cfg = audio_config(48_000, 2, b"OpusHead");
+        let hdr = parse_audio_config_message(&cfg).unwrap();
+        assert_eq!(
+            (hdr.sample_rate, hdr.channels, hdr.description_len),
+            (48_000, 2, 8)
+        );
+
+        let packet = audio_frame(42, &[1, 2, 3, 4]);
+        let hdr = parse_audio_message(&packet).unwrap();
+        assert_eq!(hdr.timestamp_us, 42);
+        assert_eq!(hdr.data_len, 4);
+    }
+
+    #[test]
+    fn rejects_malformed_audio_messages() {
+        assert!(parse_audio_config_message(&[]).is_err());
+        assert!(parse_audio_config_message(&audio_config(0, 2, &[])).is_err());
+        assert!(parse_audio_config_message(&audio_config(48_000, 0, &[])).is_err());
+        assert!(parse_audio_config_message(&audio_config(48_000, 9, &[])).is_err());
+        let mut bad = audio_config(48_000, 2, b"OpusHead");
+        bad.put_u8(0);
+        assert!(parse_audio_config_message(&bad).is_err());
+
+        assert!(parse_audio_message(&[]).is_err());
+        assert!(parse_audio_message(&audio_frame(0, &[])).is_err());
+        let mut bad = audio_frame(0, &[1, 2]);
+        bad.put_u8(9);
+        assert!(parse_audio_message(&bad).is_err());
     }
 
     #[test]

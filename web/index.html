@@ -272,7 +272,7 @@
     <header class="brand">
       <div>
         <h1>STRM <span class="role-pill">Host</span></h1>
-        <p class="muted">Share a window, tab, or your whole desktop with viewers.</p>
+        <p class="muted">Share a window, tab, or your whole desktop with viewers, including its audio when offered.</p>
       </div>
       <div id="host-badge" class="host-status"><span class="dot"></span><span id="host-state-text">Idle</span></div>
     </header>
@@ -316,7 +316,7 @@
       </label>
     </section>
 
-    <p class="hint">Starting asks the browser to pick a window, tab, or entire screen. Frame rate, quality, and resolution apply live while streaming; stop streaming to change the source.</p>
+    <p class="hint">Starting asks the browser to pick a window, tab, or entire screen. Enable “Share audio” in the picker to stream the source’s audio. Frame rate, quality, and resolution apply live while streaming; stop streaming to change the source.</p>
 
     <section class="actions">
       <button id="host-toggle" class="btn primary">Start streaming</button>
@@ -351,6 +351,7 @@
       </div>
       <div class="hud-right">
         <span class="hud-count"><span id="viewer-count">0</span>&nbsp;watching</span>
+        <button id="viewer-audio" class="btn icon" type="button" title="Toggle audio" hidden>Unmute</button>
         <button id="viewer-fullscreen" class="btn icon" type="button" title="Toggle fullscreen" hidden>Fullscreen</button>
       </div>
     </div>
@@ -366,8 +367,12 @@
 
   const MSG_CONFIG = 1;
   const MSG_FRAME = 2;
+  const MSG_AUDIO_CONFIG = 3;
+  const MSG_AUDIO = 4;
   const CONFIG_HEADER_LEN = 17;
   const FRAME_HEADER_LEN = 14;
+  const AUDIO_CONFIG_HEADER_LEN = 13;
+  const AUDIO_HEADER_LEN = 13;
   const $ = (selector) => document.querySelector(selector);
 
   const params = new URLSearchParams(window.location.search);
@@ -418,6 +423,35 @@
     };
   }
 
+  function parseAudioConfigMessage(buffer) {
+    if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < AUDIO_CONFIG_HEADER_LEN) return null;
+    const dv = new DataView(buffer);
+    if (dv.getUint8(0) !== MSG_AUDIO_CONFIG) return null;
+    const sampleRate = dv.getUint32(1);
+    const channels = dv.getUint32(5);
+    const descriptionLen = dv.getUint32(9);
+    if (buffer.byteLength !== AUDIO_CONFIG_HEADER_LEN + descriptionLen) return null;
+    if (sampleRate === 0 || sampleRate > 192000 || channels < 1 || channels > 8) return null;
+    return {
+      sampleRate,
+      channels,
+      description: new Uint8Array(buffer, AUDIO_CONFIG_HEADER_LEN, descriptionLen).slice(),
+    };
+  }
+
+  function parseAudioMessage(buffer) {
+    if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < AUDIO_HEADER_LEN) return null;
+    const dv = new DataView(buffer);
+    if (dv.getUint8(0) !== MSG_AUDIO) return null;
+    const timestampUs = Number(dv.getBigUint64(1));
+    const len = dv.getUint32(9);
+    if (buffer.byteLength !== AUDIO_HEADER_LEN + len || len === 0) return null;
+    return {
+      timestampUs,
+      data: new Uint8Array(buffer, AUDIO_HEADER_LEN, len),
+    };
+  }
+
   function buildConfigMessage(width, height, fps, avcc) {
     const out = new Uint8Array(CONFIG_HEADER_LEN + avcc.length);
     const dv = new DataView(out.buffer);
@@ -427,6 +461,17 @@
     dv.setUint32(9, fps);
     dv.setUint32(13, avcc.length);
     out.set(avcc, CONFIG_HEADER_LEN);
+    return out;
+  }
+
+  function buildAudioConfigMessage(sampleRate, channels, description) {
+    const out = new Uint8Array(AUDIO_CONFIG_HEADER_LEN + description.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint8(0, MSG_AUDIO_CONFIG);
+    dv.setUint32(1, sampleRate);
+    dv.setUint32(5, channels);
+    dv.setUint32(9, description.length);
+    out.set(description, AUDIO_CONFIG_HEADER_LEN);
     return out;
   }
 
@@ -476,7 +521,18 @@
     let starting = false;
     let displayStream = null;
     let displayTrack = null;
+    let displayAudioTrack = null;
     let encoder = null;
+    let audioEncoder = null;
+    let audioEncoderGen = 0;
+    let audioActive = false;
+    let audioPumpHandle = null;
+    let audioConfigMessage = null;
+    let audioConfigNeedsSend = false;
+    let audioLastDescription = null;
+    let audioTimestampBaseUs = null;
+    let audioSampleRate = 0;
+    let audioChannels = 0;
     let configMessage = null;
     let lastAvcc = null;
     let configNeedsSend = false;
@@ -594,11 +650,18 @@
         hostReconnectAttempt = 0;
         setHostConn('Connected', 'ok');
         showHostError('');
-        if (capturing && configMessage) {
-          // New server session: re-announce config, then force a keyframe.
-          configNeedsSend = true;
+        if (capturing) {
+          // New server session: re-announce the video and audio configs,
+          // then force a video keyframe.
           needKeyframe = true;
-          if (hostSend(configMessage)) configNeedsSend = false;
+          if (configMessage) {
+            configNeedsSend = true;
+            if (hostSend(configMessage)) configNeedsSend = false;
+          }
+          if (audioConfigMessage) {
+            audioConfigNeedsSend = true;
+            if (hostSend(audioConfigMessage)) audioConfigNeedsSend = false;
+          }
         }
       };
       ws.onmessage = (event) => {
@@ -762,6 +825,289 @@
       dv.setUint32(10, len);
       chunk.copyTo(out.subarray(FRAME_HEADER_LEN));
       hostSend(out);
+    }
+
+    function updateHostCodecLabel() {
+      if (!activeCodec) return;
+      $('#host-codec').textContent = codecLabel(activeCodec) + (audioActive ? ' + Opus' : '');
+    }
+
+    function toBytes(value) {
+      if (!value) return new Uint8Array(0);
+      if (value instanceof Uint8Array) return value.slice();
+      if (value instanceof ArrayBuffer) return new Uint8Array(value.slice(0));
+      if (ArrayBuffer.isView(value)) {
+        return new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice();
+      }
+      return new Uint8Array(0);
+    }
+
+    function updateAudioConfig(sampleRate, channels, description) {
+      const sr = Number(sampleRate) || audioSampleRate || 48000;
+      const ch = Math.max(1, Math.min(2, Number(channels) || audioChannels || 2));
+      const desc = toBytes(description);
+      const previous = audioLastDescription || new Uint8Array(0);
+      if (audioConfigMessage && sr === audioSampleRate && ch === audioChannels && bytesEqual(desc, previous)) {
+        return;
+      }
+      audioSampleRate = sr;
+      audioChannels = ch;
+      audioLastDescription = desc;
+      audioConfigMessage = buildAudioConfigMessage(sr, ch, desc);
+      audioConfigNeedsSend = true;
+    }
+
+    function onAudioEncodedChunk(chunk, metadata, generation) {
+      if (generation !== audioEncoderGen || !capturing || !audioActive) return;
+      const decoderConfig = metadata && metadata.decoderConfig;
+      if (decoderConfig) {
+        const desc = toBytes(decoderConfig.description);
+        updateAudioConfig(
+          decoderConfig.sampleRate || audioSampleRate,
+          decoderConfig.numberOfChannels || audioChannels,
+          desc.length ? desc : (audioLastDescription || new Uint8Array(0)),
+        );
+      }
+      if (!audioConfigMessage) return;
+      if (!hostWsOpen) return;
+      if (audioConfigNeedsSend) {
+        if (!hostSend(audioConfigMessage)) return;
+        audioConfigNeedsSend = false;
+      }
+      const len = chunk.byteLength;
+      if (!len) return;
+      let rawTs = Math.round(chunk.timestamp);
+      if (!Number.isFinite(rawTs) || rawTs < 0) {
+        rawTs = audioTimestampBaseUs === null ? 0 : audioTimestampBaseUs;
+      }
+      if (audioTimestampBaseUs === null) audioTimestampBaseUs = rawTs;
+      let timestampUs = rawTs - audioTimestampBaseUs;
+      if (!Number.isFinite(timestampUs) || timestampUs < 0) timestampUs = 0;
+      const out = new Uint8Array(AUDIO_HEADER_LEN + len);
+      const dv = new DataView(out.buffer);
+      dv.setUint8(0, MSG_AUDIO);
+      dv.setBigUint64(1, BigInt(Math.round(timestampUs)));
+      dv.setUint32(9, len);
+      chunk.copyTo(out.subarray(AUDIO_HEADER_LEN));
+      hostSend(out);
+    }
+
+    function ensureAudioEncoder(sampleRate, channels) {
+      if (audioEncoder && audioEncoder.state === 'configured') return true;
+      if (typeof AudioEncoder !== 'function') return false;
+      const sr = Number(sampleRate) || 48000;
+      const ch = Math.max(1, Math.min(2, Number(channels) || 1));
+      const generation = ++audioEncoderGen;
+      let newEncoder;
+      try {
+        newEncoder = new AudioEncoder({
+          output: (chunk, metadata) => onAudioEncodedChunk(chunk, metadata, generation),
+          error: (error) => {
+            if (generation !== audioEncoderGen) return;
+            showHostError('Audio encoder error: ' + (error && error.message ? error.message : error));
+            stopAudio();
+          },
+        });
+        newEncoder.configure({
+          codec: 'opus',
+          sampleRate: sr,
+          numberOfChannels: ch,
+          bitrate: ch > 1 ? 128000 : 64000,
+        });
+      } catch (error) {
+        try { if (newEncoder && newEncoder.state !== 'closed') newEncoder.close(); } catch (_) {}
+        showHostError('Could not initialize audio encoder: ' + (error && error.message ? error.message : error));
+        return false;
+      }
+      audioEncoder = newEncoder;
+      audioConfigMessage = null;
+      audioConfigNeedsSend = false;
+      audioLastDescription = null;
+      audioTimestampBaseUs = null;
+      updateAudioConfig(sr, ch, new Uint8Array(0));
+      return true;
+    }
+
+    function encodeAudioData(frame) {
+      if (!audioActive || !capturing) return;
+      if (!audioEncoder && !ensureAudioEncoder(frame.sampleRate, frame.numberOfChannels)) return;
+      if (!audioEncoder || audioEncoder.state !== 'configured') return;
+      if (audioEncoder.encodeQueueSize > 12) return;
+      let input = frame;
+      try {
+        if (frame.numberOfChannels > 2) {
+          const frames = frame.numberOfFrames;
+          const data = new Float32Array(frames * 2);
+          const plane = new Float32Array(frames);
+          for (let ch = 0; ch < 2; ch++) {
+            frame.copyTo(plane, { planeIndex: ch, format: 'f32-planar' });
+            data.set(plane, ch * frames);
+          }
+          input = new AudioData({
+            format: 'f32-planar',
+            sampleRate: frame.sampleRate,
+            numberOfFrames: frames,
+            numberOfChannels: 2,
+            timestamp: frame.timestamp,
+            data,
+          });
+        }
+        audioEncoder.encode(input);
+      } catch (error) {
+        showHostError('Audio encode failed: ' + (error && error.message ? error.message : error));
+      } finally {
+        if (input !== frame) {
+          try { input.close(); } catch (_) {}
+        }
+      }
+    }
+
+    function cancelAudioPump() {
+      if (!audioPumpHandle) return;
+      const pump = audioPumpHandle;
+      try {
+        if (pump.type === 'audio-processor') {
+          pump.active = false;
+          pump.reader.cancel().catch(() => {});
+        } else if (pump.type === 'audio-fallback') {
+          pump.active = false;
+          pump.processor.onaudioprocess = null;
+          try { pump.source.disconnect(); } catch (_) {}
+          try { pump.processor.disconnect(); } catch (_) {}
+          try { pump.sink.disconnect(); } catch (_) {}
+          pump.ctx.close().catch(() => {});
+        }
+      } catch (_) {}
+      if (audioPumpHandle === pump) audioPumpHandle = null;
+    }
+
+    function startAudioFallback(track) {
+      if (!audioActive || track.readyState !== 'live' || typeof AudioContext !== 'function') return;
+      let ctx;
+      try {
+        ctx = new AudioContext({ sampleRate: 48000 });
+      } catch (_) {
+        try { ctx = new AudioContext(); } catch (_) { return; }
+      }
+      ctx.resume().catch(() => {});
+      const source = ctx.createMediaStreamSource(new MediaStream([track]));
+      const processor = ctx.createScriptProcessor(2048, 2, 1);
+      const sink = ctx.createGain();
+      sink.gain.value = 0;
+      source.connect(processor);
+      processor.connect(sink);
+      sink.connect(ctx.destination);
+      const pump = { type: 'audio-fallback', ctx, source, processor, sink, active: true };
+      audioPumpHandle = pump;
+      processor.onaudioprocess = (event) => {
+        if (!pump.active || !audioActive) return;
+        const input = event.inputBuffer;
+        const frames = input.length;
+        const channels = Math.min(2, input.numberOfChannels);
+        if (!frames || !channels) return;
+        const data = new Float32Array(frames * channels);
+        for (let ch = 0; ch < channels; ch++) {
+          data.set(input.getChannelData(ch), ch * frames);
+        }
+        let audioData;
+        try {
+          audioData = new AudioData({
+            format: 'f32-planar',
+            sampleRate: input.sampleRate,
+            numberOfFrames: frames,
+            numberOfChannels: channels,
+            timestamp: Math.round(performance.now() * 1000),
+            data,
+          });
+          encodeAudioData(audioData);
+        } catch (error) {
+          showHostError('Audio capture failed: ' + (error && error.message ? error.message : error));
+        } finally {
+          try { if (audioData) audioData.close(); } catch (_) {}
+        }
+      };
+    }
+
+    async function pumpAudioWithProcessor(track) {
+      let processor;
+      try {
+        processor = new MediaStreamTrackProcessor({ track });
+      } catch (_) {
+        startAudioFallback(track);
+        return;
+      }
+      const reader = processor.readable.getReader();
+      const pump = { type: 'audio-processor', reader, active: true };
+      audioPumpHandle = pump;
+      let fellBack = false;
+      try {
+        while (pump.active && audioActive) {
+          const { value: frame, done } = await reader.read();
+          if (done) break;
+          try {
+            if (pump.active && audioActive) encodeAudioData(frame);
+          } finally {
+            try { frame.close(); } catch (_) {}
+          }
+        }
+      } catch (_) {
+        if (pump.active && audioActive) {
+          fellBack = true;
+          audioPumpHandle = null;
+          startAudioFallback(track);
+        }
+      } finally {
+        try { reader.releaseLock(); } catch (_) {}
+        if (audioPumpHandle === pump) audioPumpHandle = null;
+        if (!fellBack && pump.active && audioActive && track.readyState === 'live') {
+          startAudioFallback(track);
+        }
+      }
+    }
+
+    function startAudioPump(track) {
+      if (!track || typeof AudioEncoder !== 'function') return;
+      audioActive = true;
+      audioEncoderGen++;
+      audioEncoder = null;
+      audioConfigMessage = null;
+      audioConfigNeedsSend = false;
+      audioLastDescription = null;
+      audioTimestampBaseUs = null;
+      audioSampleRate = 0;
+      audioChannels = 0;
+      if (typeof MediaStreamTrackProcessor === 'function') {
+        pumpAudioWithProcessor(track);
+      } else {
+        startAudioFallback(track);
+      }
+    }
+
+    function stopAudio() {
+      audioActive = false;
+      audioEncoderGen++;
+      cancelAudioPump();
+      if (audioEncoder) {
+        try {
+          if (audioEncoder.state !== 'closed') audioEncoder.close();
+        } catch (_) {}
+        audioEncoder = null;
+      }
+      audioConfigMessage = null;
+      audioConfigNeedsSend = false;
+      audioLastDescription = null;
+      audioTimestampBaseUs = null;
+      audioSampleRate = 0;
+      audioChannels = 0;
+      if (displayAudioTrack) {
+        try { displayAudioTrack.removeEventListener('ended', onAudioTrackEnded); } catch (_) {}
+        displayAudioTrack = null;
+      }
+      updateHostCodecLabel();
+    }
+
+    function onAudioTrackEnded() {
+      stopAudio();
     }
 
     function createConfiguredEncoder(config, generation) {
@@ -1016,7 +1362,7 @@
 
       let stream;
       try {
-        stream = await navigator.mediaDevices.getDisplayMedia({ video: videoConstraints, audio: false });
+        stream = await navigator.mediaDevices.getDisplayMedia({ video: videoConstraints, audio: true });
       } catch (error) {
         starting = false;
         updateHostUi();
@@ -1036,6 +1382,7 @@
         showHostError('The capture stream did not contain a video track.');
         return;
       }
+      const audioTrack = stream.getAudioTracks()[0] || null;
 
       hostPreview.srcObject = stream;
       try {
@@ -1099,13 +1446,18 @@
       encoder = newEncoder;
       displayStream = stream;
       displayTrack = track;
+      displayAudioTrack = audioTrack;
       capturing = true;
       starting = false;
       encodingActive = true;
       track.addEventListener('ended', onTrackEnded);
+      if (audioTrack) {
+        audioTrack.addEventListener('ended', onAudioTrackEnded);
+        startAudioPump(audioTrack);
+      }
 
       $('#host-output').textContent = width + '×' + height + ' @ ' + fps;
-      $('#host-codec').textContent = codecLabel(activeCodec);
+      updateHostCodecLabel();
       $('#host-bitrate').textContent = (bitrate / 1000000).toFixed(1) + ' Mbps';
       updateHostUi();
       startPump(track);
@@ -1169,7 +1521,7 @@
       scaleCanvas.height = height;
 
       $('#host-output').textContent = width + '×' + height + ' @ ' + fps;
-      $('#host-codec').textContent = codecLabel(activeCodec);
+      updateHostCodecLabel();
       $('#host-bitrate').textContent = (bitrate / 1000000).toFixed(1) + ' Mbps';
       showHostError('');
       try {
@@ -1185,6 +1537,8 @@
       settingsApplySeq++;
       encoderGen++;
       cancelPump();
+      stopAudio();
+      activeCodec = '';
       if (encoder) {
         try {
           if (encoder.state !== 'closed') encoder.close();
@@ -1206,6 +1560,7 @@
       needKeyframe = true;
       lastAcceptedSourceTimestampUs = -1;
       nextFrameDueUs = -1;
+      displayAudioTrack = null;
       for (const id of ['#host-output', '#host-codec', '#host-bitrate']) {
         $(id).textContent = '—';
       }
@@ -1256,6 +1611,7 @@
     const videoInfo = $('#viewer-video-info');
     const viewerCountEl = $('#viewer-count');
     const smallStatus = $('#viewer-status-small');
+    const audioButton = $('#viewer-audio');
     const fullscreenButton = $('#viewer-fullscreen');
     const stage = $('#stage');
 
@@ -1274,6 +1630,15 @@
     let framesRendered = 0;
     let fpsWindowStart = performance.now();
     let fpsEstimate = 0;
+    let audioDecoder = null;
+    let audioDecoderGen = 0;
+    let audioConfig = null;
+    let audioCtx = null;
+    let audioGain = null;
+    let audioMuted = true;
+    let audioNextTime = 0;
+    let audioLastTimestampSec = -1;
+    const audioSources = new Set();
 
     const viewerClientId = (() => {
       const storageKey = 'strm-viewer-client';
@@ -1316,6 +1681,203 @@
       if (decoder) {
         try { decoder.close(); } catch (_) {}
         decoder = null;
+      }
+    }
+
+    function updateMediaInfo() {
+      if (decoderConfig) {
+        videoInfo.textContent = decoderConfig.width + '×' + decoderConfig.height + ' @ ' + decoderConfig.fps
+          + (audioConfig ? ' · Opus' : '');
+      } else if (lastStatus && lastStatus.live) {
+        videoInfo.textContent = lastStatus.width + '×' + lastStatus.height + ' @ ' + lastStatus.fps
+          + (audioConfig ? ' · Opus' : '');
+      } else {
+        videoInfo.textContent = '';
+      }
+    }
+
+    function updateAudioButton() {
+      if (!audioConfig) {
+        audioButton.hidden = true;
+        return;
+      }
+      audioButton.hidden = false;
+      if (audioMuted) {
+        audioButton.textContent = 'Unmute';
+      } else if (!audioCtx || audioCtx.state !== 'running') {
+        audioButton.textContent = 'Enable audio';
+      } else {
+        audioButton.textContent = 'Mute';
+      }
+    }
+
+    function ensureAudioContext() {
+      if (audioCtx) return audioCtx;
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return null;
+      try {
+        audioCtx = new Ctx({ latencyHint: 'interactive' });
+        audioGain = audioCtx.createGain();
+        audioGain.gain.value = audioMuted ? 0 : 1;
+        audioGain.connect(audioCtx.destination);
+        audioCtx.addEventListener('statechange', updateAudioButton);
+      } catch (_) {
+        audioCtx = null;
+        audioGain = null;
+        return null;
+      }
+      return audioCtx;
+    }
+
+    function stopScheduledAudio() {
+      audioNextTime = 0;
+      audioLastTimestampSec = -1;
+      for (const source of audioSources) {
+        try { source.stop(); } catch (_) {}
+      }
+      audioSources.clear();
+    }
+
+    function resetAudioState() {
+      audioDecoderGen++;
+      if (audioDecoder) {
+        try { audioDecoder.close(); } catch (_) {}
+        audioDecoder = null;
+      }
+      audioConfig = null;
+      stopScheduledAudio();
+      updateAudioButton();
+    }
+
+    function configureViewerAudio(config) {
+      if (typeof AudioDecoder !== 'function' || typeof EncodedAudioChunk !== 'function') {
+        resetAudioState();
+        updateMediaInfo();
+        return;
+      }
+      if (audioDecoder) {
+        try { audioDecoder.close(); } catch (_) {}
+        audioDecoder = null;
+      }
+      audioDecoderGen++;
+      audioConfig = config;
+      stopScheduledAudio();
+      updateAudioButton();
+      updateMediaInfo();
+    }
+
+    function ensureAudioDecoder() {
+      if (audioDecoder && audioDecoder.state === 'configured') return true;
+      if (!audioConfig) return false;
+      if (typeof AudioDecoder !== 'function' || typeof EncodedAudioChunk !== 'function') return false;
+      const config = audioConfig;
+      const generation = ++audioDecoderGen;
+      let created;
+      try {
+        created = new AudioDecoder({
+          output: (audioData) => {
+            if (generation !== audioDecoderGen) {
+              try { audioData.close(); } catch (_) {}
+              return;
+            }
+            scheduleAudio(audioData);
+          },
+          error: (error) => {
+            if (generation !== audioDecoderGen) return;
+            console.warn('STRM audio decode error:', error);
+            audioDecoder = null;
+            try { created.close(); } catch (_) {}
+          },
+        });
+      } catch (error) {
+        console.warn('STRM audio decoder creation failed:', error);
+        audioDecoder = null;
+        return false;
+      }
+      const opts = {
+        codec: 'opus',
+        sampleRate: config.sampleRate,
+        numberOfChannels: config.channels,
+      };
+      if (config.description && config.description.byteLength) {
+        opts.description = config.description;
+      }
+      try {
+        created.configure(opts);
+      } catch (error) {
+        console.warn('STRM audio decoder configure failed:', error);
+        try { created.close(); } catch (_) {}
+        audioDecoder = null;
+        return false;
+      }
+      audioDecoder = created;
+      return true;
+    }
+
+    function decodeAudioPacket(packet) {
+      if (!audioConfig) return;
+      if (audioDecoder && audioDecoder.decodeQueueSize > 50) {
+        try { audioDecoder.close(); } catch (_) {}
+        audioDecoder = null;
+      }
+      if (!ensureAudioDecoder()) return;
+      try {
+        audioDecoder.decode(new EncodedAudioChunk({
+          type: 'key',
+          timestamp: Math.max(0, Math.round(packet.timestampUs)),
+          data: packet.data,
+        }));
+      } catch (error) {
+        console.warn('STRM audio decode submit failed:', error);
+        try { audioDecoder.close(); } catch (_) {}
+        audioDecoder = null;
+      }
+    }
+
+    function scheduleAudio(audioData) {
+      try {
+        if (audioMuted) {
+          audioNextTime = 0;
+          audioLastTimestampSec = -1;
+          return;
+        }
+        const ctx = ensureAudioContext();
+        if (!ctx || !audioGain || ctx.state !== 'running') return;
+        const channels = Math.min(2, audioData.numberOfChannels || 1);
+        const frames = audioData.numberOfFrames || 0;
+        const rate = audioData.sampleRate || 48000;
+        if (!frames || !channels) return;
+        const buffer = ctx.createBuffer(channels, frames, rate);
+        const plane = new Float32Array(frames);
+        for (let ch = 0; ch < channels; ch++) {
+          audioData.copyTo(plane, { planeIndex: ch, format: 'f32-planar' });
+          buffer.copyToChannel(plane, ch);
+        }
+        const now = ctx.currentTime;
+        const duration = frames / rate;
+        const tsSec = audioData.timestamp / 1000000;
+        let when;
+        if (
+          audioNextTime === 0 ||
+          audioNextTime < now - 0.05 ||
+          (audioLastTimestampSec >= 0 && (tsSec < audioLastTimestampSec - 0.01 || tsSec - audioLastTimestampSec > 0.5))
+        ) {
+          when = now + 0.06;
+        } else {
+          when = Math.max(audioNextTime, now + 0.02);
+        }
+        audioLastTimestampSec = tsSec;
+        audioNextTime = when + duration;
+        const source = ctx.createBufferSource();
+        source.buffer = buffer;
+        source.connect(audioGain);
+        source.onended = () => { audioSources.delete(source); };
+        audioSources.add(source);
+        source.start(when);
+      } catch (error) {
+        console.warn('STRM audio playback failed:', error);
+      } finally {
+        try { audioData.close(); } catch (_) {}
       }
     }
 
@@ -1362,7 +1924,7 @@
 
     function configureDecoder(config) {
       decoderConfig = config;
-      videoInfo.textContent = config.width + '×' + config.height + ' @ ' + config.fps;
+      updateMediaInfo();
       framesRendered = 0;
       fpsWindowStart = performance.now();
       resetDecoder();
@@ -1453,6 +2015,12 @@
       } else if (type === MSG_FRAME) {
         const frame = parseFrameMessage(buffer);
         if (frame) decodeFrame(frame);
+      } else if (type === MSG_AUDIO_CONFIG) {
+        const config = parseAudioConfigMessage(buffer);
+        if (config) configureViewerAudio(config);
+      } else if (type === MSG_AUDIO) {
+        const packet = parseAudioMessage(buffer);
+        if (packet) decodeAudioPacket(packet);
       }
     }
 
@@ -1467,8 +2035,10 @@
       lastStatus = message;
       viewerCountEl.textContent = String(Number(message.viewer_count) || 0);
       if (message.live) {
+        if (message.audio === false && audioConfig) resetAudioState();
         setViewerPill('Live', true, false);
-        videoInfo.textContent = message.width + '×' + message.height + ' @ ' + message.fps;
+        videoInfo.textContent = message.width + '×' + message.height + ' @ ' + message.fps
+          + (audioConfig ? ' · Opus' : '');
         if (!firstFrameRendered) {
           showOverlay('Waiting for video…', '', true);
         } else {
@@ -1478,6 +2048,7 @@
         firstFrameRendered = false;
         fpsEstimate = 0;
         smallStatus.textContent = '';
+        resetAudioState();
         setViewerPill(message.host_connected ? 'Standby' : 'Offline', false, false);
         videoInfo.textContent = '';
         const title = message.host_connected
@@ -1563,6 +2134,7 @@
         viewerWs = null;
         viewerWsOpen = false;
         resetDecoder();
+        resetAudioState();
         firstFrameRendered = false;
         setViewerPill('Reconnecting', false, true);
         showOverlay('Connection lost', 'Reconnecting…', true);
@@ -1570,6 +2142,29 @@
       };
       ws.onerror = () => {};
     }
+
+    audioButton.addEventListener('click', async () => {
+      if (!audioConfig) return;
+      if (audioMuted) {
+        audioMuted = false;
+        const ctx = ensureAudioContext();
+        if (ctx && ctx.state !== 'running') {
+          try { await ctx.resume(); } catch (_) {}
+        }
+        if (audioGain) audioGain.gain.value = 1;
+        stopScheduledAudio();
+      } else if (!audioCtx || audioCtx.state !== 'running') {
+        const ctx = ensureAudioContext();
+        if (ctx && ctx.state !== 'running') {
+          try { await ctx.resume(); } catch (_) {}
+        }
+      } else {
+        audioMuted = true;
+        if (audioGain) audioGain.gain.value = 0;
+        stopScheduledAudio();
+      }
+      updateAudioButton();
+    });
 
     if (document.fullscreenEnabled && typeof stage.requestFullscreen === 'function') {
       fullscreenButton.hidden = false;

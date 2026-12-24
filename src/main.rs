@@ -205,6 +205,10 @@ async fn handle_socket(
                             let result = match data.first() {
                                 Some(&protocol::MSG_CONFIG) => state.hub.apply_config(id, data),
                                 Some(&protocol::MSG_FRAME) => state.hub.publish_frame(id, data),
+                                Some(&protocol::MSG_AUDIO_CONFIG) => {
+                                    state.hub.apply_audio_config(id, data)
+                                }
+                                Some(&protocol::MSG_AUDIO) => state.hub.publish_audio(id, data),
                                 _ => Err("unknown binary message type"),
                             };
                             if let Err(error) = result {

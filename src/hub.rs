@@ -10,7 +10,9 @@ use bytes::Bytes;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
-use crate::protocol::{parse_config_message, parse_frame_message};
+use crate::protocol::{
+    parse_audio_config_message, parse_audio_message, parse_config_message, parse_frame_message,
+};
 
 /// Enough for the cached GOP plus a bounded amount of live frames before a
 /// slow viewer is disconnected and reconnects from a fresh GOP.
@@ -44,6 +46,7 @@ struct StreamMeta {
     width: u32,
     height: u32,
     fps: u32,
+    audio: bool,
 }
 
 #[derive(Serialize)]
@@ -54,6 +57,7 @@ struct StatusPayload {
     width: u32,
     height: u32,
     fps: u32,
+    audio: bool,
     viewer_count: usize,
     host_connected: bool,
 }
@@ -70,6 +74,7 @@ struct Inner {
     host_id: Option<u64>,
     viewer_keys: HashMap<String, u64>,
     config_msg: Option<Bytes>,
+    audio_config_msg: Option<Bytes>,
     gop: VecDeque<Bytes>,
     stream: StreamMeta,
 }
@@ -89,6 +94,7 @@ impl Inner {
             width: self.stream.width,
             height: self.stream.height,
             fps: self.stream.fps,
+            audio: self.stream.audio,
             viewer_count: self.viewer_count(),
             host_connected: self.host_id.is_some(),
         };
@@ -114,6 +120,7 @@ impl Inner {
 
     fn reset_stream(&mut self) {
         self.config_msg = None;
+        self.audio_config_msg = None;
         self.gop.clear();
         self.stream = StreamMeta::default();
         for client in self.clients.values_mut() {
@@ -160,6 +167,7 @@ impl Hub {
                 host_id: None,
                 viewer_keys: HashMap::new(),
                 config_msg: None,
+                audio_config_msg: None,
                 gop: VecDeque::new(),
                 stream: StreamMeta::default(),
             }),
@@ -232,6 +240,9 @@ impl Hub {
         if let Some(config) = &inner.config_msg {
             let _ = tx.try_send(Outbound::Binary(config.clone()));
         }
+        if let Some(audio_config) = &inner.audio_config_msg {
+            let _ = tx.try_send(Outbound::Binary(audio_config.clone()));
+        }
         for frame in &inner.gop {
             let _ = tx.try_send(Outbound::Binary(frame.clone()));
         }
@@ -281,6 +292,7 @@ impl Hub {
             width: header.width,
             height: header.height,
             fps: header.fps,
+            audio: inner.audio_config_msg.is_some(),
         };
         inner.broadcast_status();
 
@@ -290,6 +302,68 @@ impl Hub {
                 continue;
             }
             client.awaiting_keyframe = true;
+            if client.tx.try_send(Outbound::Binary(data.clone())).is_err() {
+                removed.push(*cid);
+            }
+        }
+        let removed_any = !removed.is_empty();
+        for cid in removed {
+            inner.remove_client(cid);
+        }
+        if removed_any {
+            inner.broadcast_status();
+        }
+        Ok(())
+    }
+
+    /// Accept an audio config message from the host: cache it, update status
+    /// and broadcast it to all viewers.
+    pub fn apply_audio_config(&self, id: u64, data: Bytes) -> Result<(), &'static str> {
+        parse_audio_config_message(&data)?;
+        let mut inner = self.lock();
+        if inner.host_id != Some(id) {
+            return Ok(());
+        }
+        let was_audio = inner.stream.audio;
+        inner.audio_config_msg = Some(data.clone());
+        inner.stream.audio = true;
+        if !was_audio {
+            inner.broadcast_status();
+        }
+
+        let mut removed = Vec::new();
+        for (cid, client) in inner.clients.iter_mut() {
+            if client.role != Role::Viewer {
+                continue;
+            }
+            if client.tx.try_send(Outbound::Binary(data.clone())).is_err() {
+                removed.push(*cid);
+            }
+        }
+        let removed_any = !removed.is_empty();
+        for cid in removed {
+            inner.remove_client(cid);
+        }
+        if removed_any {
+            inner.broadcast_status();
+        }
+        Ok(())
+    }
+
+    /// Relay one encoded audio packet to all viewers. Audio packets are
+    /// independent of video keyframes and are not cached in the GOP.
+    pub fn publish_audio(&self, id: u64, data: Bytes) -> Result<(), &'static str> {
+        parse_audio_message(&data)?;
+        let mut inner = self.lock();
+        if inner.host_id != Some(id) || inner.audio_config_msg.is_none() {
+            return Ok(());
+        }
+
+        let mut removed = Vec::new();
+        for (cid, client) in inner.clients.iter_mut() {
+            if client.role != Role::Viewer {
+                continue;
+            }
             if client.tx.try_send(Outbound::Binary(data.clone())).is_err() {
                 removed.push(*cid);
             }
@@ -382,7 +456,8 @@ impl Hub {
 mod tests {
     use super::*;
     use crate::protocol::{
-        CONFIG_HEADER_LEN, FLAG_KEYFRAME, FRAME_HEADER_LEN, MSG_CONFIG, MSG_FRAME,
+        AUDIO_CONFIG_HEADER_LEN, AUDIO_HEADER_LEN, CONFIG_HEADER_LEN, FLAG_KEYFRAME,
+        FRAME_HEADER_LEN, MSG_AUDIO, MSG_AUDIO_CONFIG, MSG_CONFIG, MSG_FRAME,
     };
     use bytes::{BufMut, BytesMut};
 
@@ -406,6 +481,25 @@ mod tests {
         let mut b = BytesMut::with_capacity(FRAME_HEADER_LEN + payload.len());
         b.put_u8(MSG_FRAME);
         b.put_u8(if key { FLAG_KEYFRAME } else { 0 });
+        b.put_u64(ts);
+        b.put_u32(payload.len() as u32);
+        b.put_slice(payload);
+        b.freeze()
+    }
+
+    fn audio_config_msg(sample_rate: u32, channels: u32, description: &[u8]) -> Bytes {
+        let mut b = BytesMut::with_capacity(AUDIO_CONFIG_HEADER_LEN + description.len());
+        b.put_u8(MSG_AUDIO_CONFIG);
+        b.put_u32(sample_rate);
+        b.put_u32(channels);
+        b.put_u32(description.len() as u32);
+        b.put_slice(description);
+        b.freeze()
+    }
+
+    fn audio_msg(ts: u64, payload: &[u8]) -> Bytes {
+        let mut b = BytesMut::with_capacity(AUDIO_HEADER_LEN + payload.len());
+        b.put_u8(MSG_AUDIO);
         b.put_u64(ts);
         b.put_u32(payload.len() as u32);
         b.put_slice(payload);
@@ -500,6 +594,59 @@ mod tests {
         let delta2 = frame_msg(false, 33_333, &[0, 0, 0, 1, 9]);
         hub.publish_frame(host.id, delta2.clone()).unwrap();
         assert!(drain(&mut late.rx).contains(&Outbound::Binary(delta2)));
+    }
+
+    #[test]
+    fn relays_audio_config_and_packets_and_resets_on_host_leave() {
+        let hub = Hub::new();
+        let host = hub.join_host();
+        let mut viewer = hub.join_viewer(None);
+        let _ = drain(&mut viewer.rx);
+
+        let audio_cfg = audio_config_msg(48_000, 2, b"OpusHead");
+        hub.apply_audio_config(host.id, audio_cfg.clone()).unwrap();
+        let packet = audio_msg(20_000, &[1, 2, 3]);
+        hub.publish_audio(host.id, packet.clone()).unwrap();
+
+        let msgs = drain(&mut viewer.rx);
+        assert!(msgs.contains(&Outbound::Binary(audio_cfg.clone())));
+        assert!(msgs.contains(&Outbound::Binary(packet.clone())));
+        let status = status_of(&hub);
+        assert_eq!(status["audio"], true);
+        assert_eq!(status["live"], false);
+
+        // A late viewer receives the cached audio config but not past packets.
+        let mut late = hub.join_viewer(None);
+        let msgs = drain(&mut late.rx);
+        assert_eq!(msgs.len(), 2); // status + audio config
+        assert!(matches!(msgs[0], Outbound::Text(_)));
+        assert_eq!(msgs[1], Outbound::Binary(audio_cfg.clone()));
+        let late_status: serde_json::Value = match &msgs[0] {
+            Outbound::Text(t) => serde_json::from_slice(t).unwrap(),
+            _ => unreachable!(),
+        };
+        assert_eq!(late_status["audio"], true);
+
+        let video_cfg = config_msg(1280, 720, 60);
+        hub.apply_config(host.id, video_cfg.clone()).unwrap();
+        let key = frame_msg(true, 0, &[0, 0, 0, 1, 1]);
+        hub.publish_frame(host.id, key).unwrap();
+        let msgs = drain(&mut late.rx);
+        assert!(msgs.contains(&Outbound::Binary(video_cfg)));
+        let status = status_of(&hub);
+        assert_eq!(status["live"], true);
+        assert_eq!(status["audio"], true);
+
+        hub.leave(host.id);
+        let status = status_of(&hub);
+        assert_eq!(status["live"], false);
+        assert_eq!(status["audio"], false);
+        assert_eq!(status["width"], 0);
+
+        let mut after = hub.join_viewer(None);
+        let msgs = drain(&mut after.rx);
+        assert!(matches!(msgs[0], Outbound::Text(_)));
+        assert!(!msgs.iter().any(|m| matches!(m, Outbound::Binary(_))));
     }
 
     #[test]
