@@ -1967,7 +1967,6 @@
     const DECAY_AUDIO_SAFETY_MS = 20;
     const VIDEO_RENDER_LEAD_MS = 8;
     const VIDEO_STALL_LATE_MS = 25;
-    const VIDEO_STALE_DROP_MS = 60;
     // Must comfortably exceed the maximum adaptive delay at 60 fps (~15
     // frames at 250ms); otherwise steady-state arrivals evict frames before
     // their due time.
@@ -1978,7 +1977,7 @@
     // lateness beyond the playback ceiling.
     const SYNC_LATE_THRESHOLD_MS = PLAYBACK_DELAY_MAX_MS;
     const SYNC_REBASE_HOLD_MS = 2000;
-    const SYNC_EARLY_THRESHOLD_MS = -400;
+    const SYNC_EARLY_THRESHOLD_MS = -40;
     const AUDIO_LATE_DROP_SEC = 0.03;
     const AUDIO_GAP_THRESHOLD_SEC = 0.02;
     const AUDIO_OVERLAP_TOLERANCE_SEC = 0.03;
@@ -2860,12 +2859,6 @@
         const due = Number.isFinite(computedDue) ? computedDue : now;
         if (due <= dueThreshold) {
           videoQueue.shift();
-          if (due < now - VIDEO_STALE_DROP_MS) {
-            // Cached GOP / backlog frame well behind the playback clock.
-            recordAdaptiveSample('video', true, now);
-            try { frame.close(); } catch (_) {}
-            continue;
-          }
           if (selected) {
             // The newer frame is also due now; keep it to stay on the live
             // timeline. Only count the discarded frame if it actually missed

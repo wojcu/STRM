@@ -251,6 +251,135 @@ WebSocket endpoint: `/ws`
   viewer page to distinguish token rejection from transient connection loss).
   CORS is permissive so the externally hosted page can reach the server.
 
+## Next steps
+
+The first small latency fixes are in place: a late frame is drawn when no newer
+frame is due instead of being discarded, and the viewer clock can reclaim
+hidden delay after a slow join once the path is more than 40ms faster for a
+sustained period.
+
+The remaining latency work is planned as a staged effort targeting perceived
+latency under 100ms at 1080p60 without making playback less smooth than today.
+Viewers may be on LAN/Wi-Fi, tailnet/VPN, open ports/VPS, or Tailscale Funnel;
+hosts may use Chromium, Safari, or Firefox. On constrained links the target is
+to reduce frame rate first, quality second, and never give up latency.
+
+### Instrument and benchmark
+
+- Add `tools/bench.mjs` (Node 22, no dependencies, drives Chromium over its
+  debug port). A pattern tab draws its clock as a barcode; the host captures it,
+  and the bench reads the barcode back from the viewer's canvas by wrapping
+  `drawImage` in the page and workers, so the same probe works across builds.
+- Report p50/p95/p99 perceived latency, freezes, repeated frames, and fps. Run
+  scenarios with `tc netem` (delay, jitter, loss, slow links) applied from
+  server to viewer only, and record baseline results for the current build with
+  adaptive delay on and off in `tools/bench-results.md`.
+- Bench targets: clean LAN p95 ≤65ms; Wi-Fi-like 3ms ±5ms ≤75ms; 30ms ±3ms
+  round trip ≤85ms; same with 0.1% loss ≤100ms; 1% loss over UDP ≤100ms; a
+  5Mbit/s cut recovers to ≤100ms within 1s; a permanent 160ms path increase
+  settles to path delay + 50ms; a 200ms slower path during the first 1.5s after
+  join recovers within 1s; another viewer joining does not interrupt existing
+  viewers and sees a picture within 500ms. No freezes (>100ms unchanged
+  picture), and smoothness at least as good as the current adaptive build.
+
+### Encoder, keyframes, and decoder header
+
+- Tune `pickEncoderConfig`: set `bitrateMode: 'constant'`, try GPU before
+  software and High → Main → Constrained Baseline, optionally with two frame
+  layers (`scalabilityMode: 'L1T2'`) before single-layer candidates, keeping
+  today's config as the last resort. Surface the selected codec/hardware/layers
+  on the host page.
+- Reduce keyframe spikes: keyframes only on encoder start or when the server
+  requests one; remove periodic, join, and bitrate-cut keyframes. Keep requests
+  pending until a keyframe is emitted. New viewers receive config plus a fresh
+  keyframe instead of cached GOP replay; merge requests to one per 250ms.
+- Handle still screens by retaining and re-encoding the last frame on keyframe
+  request and after 100ms of silence (five repeats to sharpen, then one per
+  second). Skip source frames before encoding when the encoder has more than
+  one frame waiting or two frames are unsent.
+- Remove the canvas scaling detour where WebCodecs encoder scaling is reliable,
+  keeping the canvas as a fallback when output size differs.
+- Add `src/avcc.rs` with an SPS rewriter that requests zero frame reordering
+  (returning the original on any parse doubt) and an `is_droppable` check for
+  unreferenced frames (`nal_ref_idc == 0`). Add a decoder watchdog that reopens
+  the decoder in software mode if frames remain held too long, covering
+  Firefox/Safari.
+- Update hub/server tests that currently expect cached-frame replay or the old
+  congestion signal.
+
+### Server queue with bounded latency
+
+- Add per-viewer video confirmations (`[5][u64 timestamp_us]`) so the server
+  can measure real end-to-end delay even through Funnel's relay.
+- Replace the fixed 160-slot viewer channel with a queue that uses virtual-time
+  rules for tests: hold video while the oldest confirmed frame exceeds best RTT
+  +40ms; drop unreferenced frames at half rate if extra delay stays above 20ms
+  for 100ms; request 85% bitrate after 300ms; clear and request a keyframe if
+  backlog exceeds the last keyframe or 250ms (per-viewer backoff 2s → 10s);
+  return to full rate after 3s below 8ms extra delay with doubling recovery
+  windows. Audio and control messages always get priority.
+- Merge viewer requests into one host `rate` message (`kbps`, `fps_div` 1|2),
+  replacing the current congestion signal, with +8%/second recovery.
+- Split socket read and write tasks so blocked writes cannot stop
+  confirmations, and use an acceptor that sets `TCP_NODELAY` plus Linux
+  `TCP_NOTSENT_LOWAT` (32KB) and BBR when available.
+
+### Page engine in a worker and measured hold
+
+- Move capture/decode/draw orchestration into a worker (worker and audio worklet
+  source embedded in `web/index.html` and started from Blob URLs), keeping UI
+  logic on the main thread. Transfer the capture track/processor or frames to
+  the worker; transfer the viewer canvas via `transferControlToOffscreen`.
+- Add a shared host/server/viewer clock and use `captureTime` when available
+  (or source timestamp plus minimum recent delivery delay). Measure actual
+  arrival age (`decoded_at - captured_at`), derive the hold from the 99.5th
+  percentile over the last 10s, cap it around 73ms at 60Hz (accounting for
+  refresh timing), rise immediately, and decay by 15ms/s. Show newest frame
+  whose deadline passed; tolerate ±4ms refresh drift; if even fastest frames
+  exceed the cap, draw as soon as decoded.
+- Revisit the `Auto` off semantics if adopting a zero-hold mode: the current
+  product behavior fixes it at the 70ms minimum; a zero-hold mode is a
+  behavior change to decide before adopting this engine.
+- Use 10ms Opus packets with a small AudioWorklet buffer adjusting speed by at
+  most 0.5%; let audio trail video by up to 60ms rather than delaying video.
+- Show perceived latency (p50/p95) and freezes in the HUD, with green meaning
+  ≤100ms, instead of only showing the adaptive hold.
+
+### UDP path (WebTransport)
+
+- Add `src/udp.rs` using `wtransport` (quinn/ring/self-signed support) on the
+  same port number as TCP, with `--udp-port`, `--udp-url`, and `--no-udp` flags.
+  Generate/renew a local certificate and pass its hash plus a one-time ticket
+  over the already authenticated WebSocket, preserving viewer-token rules.
+- Start playback over WebSocket while trying UDP for 3s; mark the switch point
+  on WebSocket, and fall back on confirmation silence with a keyframe request.
+  Tailscale Funnel viewers stay on WebSocket.
+- Give each video frame its own stream with a reference-frame count so the
+  viewer can restore order and tell harmless gaps from loss; prioritize
+  referenced frames and cancel unreferenced frames older than 75ms. Repeat the
+  previous two audio packets in datagrams so loss heals without a round trip.
+  Add ~15% parity packets only if the 1% loss benchmark misses its target.
+- Keep the same bounded queue rules and compare BBR with CUBIC in the bench.
+
+### Rollout and verification
+
+- Ship the completed small fixes standalone; keep the later work on a
+  `low-latency` branch one commit per stage with bench results after each.
+  Reject any stage that makes a benchmark row less smooth.
+- Add protocol versioning (`proto: 2`) and a viewer notice when an older server
+  is detected; update README protocol/flags and deployment notes when staging.
+- Verify with Rust tests (SPS rewriting, virtual-time queue rules, UDP ticket
+  checks), Node engine tests (hold, frame selection, ordering, clock), and the
+  benchmark. Manually film host and viewer screens together in slow motion on
+  Linux, Windows, and macOS to confirm displayed latency.
+
+Limits to keep in mind: about 45ms is fixed cost at 60Hz, so latency cannot stay
+under 100ms when one-way distance exceeds roughly 50ms; Funnel is TCP-only and
+relayed; Linux GPU encoding lacks droppable frames so one slow viewer may lower
+everyone's frame rate; Firefox/Safari hosts are supported but tend to have
+more capture jitter; host-to-server remains WebSocket and assumes same-machine
+or LAN hosting.
+
 ## Verification
 
 ```bash
