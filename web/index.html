@@ -416,7 +416,7 @@
     </div>
     <div class="hud hud-bottom">
       <div class="hud-status">
-        <span id="viewer-delay-dot" class="delay-dot" title="Playback delay: 70 ms" aria-label="Playback delay: 70 ms" role="img"></span>
+        <span id="viewer-delay-dot" class="delay-dot" title="Perceived latency: —" aria-label="Perceived latency: —" role="img"></span>
         <span id="viewer-status-small" class="hud-meta"></span>
       </div>
       <div class="player-controls" role="group" aria-label="Playback controls">
@@ -431,7 +431,7 @@
           </button>
           <input id="viewer-volume" class="volume-slider" type="range" min="0" max="100" step="1" value="100" aria-label="Volume">
         </div>
-        <button id="viewer-adaptive" class="btn icon player-btn" type="button" title="Adaptive playback delay: on (70–250 ms)" aria-label="Disable adaptive playback delay" aria-pressed="true">Auto</button>
+        <button id="viewer-adaptive" class="btn icon player-btn" type="button" title="Adaptive playback delay: on, currently 70 ms" aria-label="Disable adaptive playback delay" aria-pressed="true">Auto 70ms</button>
         <button id="viewer-fullscreen" class="btn icon player-btn" type="button" title="Toggle fullscreen" aria-label="Toggle fullscreen" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>
         </button>
@@ -648,6 +648,16 @@
       ? new OffscreenCanvas(2, 2)
       : document.createElement('canvas');
     const scaleCtx = scaleCanvas.getContext('2d');
+
+    // Media timestamps use an epoch-based monotonic clock so viewers can
+    // measure capture-to-display age while still sharing one host timeline
+    // between video and audio.
+    const hostClockOriginMs = Number.isFinite(performance.timeOrigin) && performance.timeOrigin > 0
+      ? performance.timeOrigin
+      : Date.now() - performance.now();
+    function hostClockUs() {
+      return Math.round((hostClockOriginMs + performance.now()) * 1000);
+    }
 
     const supportError = (() => {
       if (!window.isSecureContext) {
@@ -1158,7 +1168,7 @@
       const channels = Math.min(2, frame.numberOfChannels || 0);
       if (!frames || !sampleRate || !channels) return;
       const durationUs = (frames * 1000000) / sampleRate;
-      const nowUs = performance.now() * 1000;
+      const nowUs = hostClockUs();
       if (audioNextInputTimestampUs === null) {
         // AudioData timestamps refer to the start of the buffer; the frame is
         // delivered at the end of its buffer window.
@@ -1264,7 +1274,7 @@
             sampleRate: input.sampleRate,
             numberOfFrames: frames,
             numberOfChannels: channels,
-            timestamp: Math.round(performance.now() * 1000),
+            timestamp: hostClockUs(),
             data,
           });
           encodeAudioData(audioData);
@@ -1400,7 +1410,7 @@
     function nextTimestampUs(sourceTimestampUs) {
       let timestampUs = Number.isFinite(sourceTimestampUs) && sourceTimestampUs >= 0
         ? Math.round(sourceTimestampUs)
-        : Math.round(performance.now() * 1000);
+        : hostClockUs();
       if (timestampUs <= lastTimestampUs) timestampUs = lastTimestampUs + 1;
       lastTimestampUs = timestampUs;
       return timestampUs;
@@ -1426,9 +1436,9 @@
 
       const captureTsUs = metadata && typeof metadata.mediaTime === 'number' && Number.isFinite(metadata.mediaTime)
         ? metadata.mediaTime * 1000000
-        : performance.now() * 1000;
+        : hostClockUs();
       if (!shouldAcceptSourceTimestamp(captureTsUs)) return;
-      const rawTimestampUs = performance.now() * 1000;
+      const rawTimestampUs = hostClockUs();
       const timestampUs = nextTimestampUs(rawTimestampUs);
 
       let frame;
@@ -1456,12 +1466,12 @@
       if (frameWidth > 0 && frameHeight > 0) noteSourceSize(frameWidth, frameHeight);
       if (encoder.encodeQueueSize > 3) return;
       // Rate-limit on the frame's capture timestamp, but stamp encoded output
-      // on the shared performance.now clock used by audio.
+      // on the shared epoch-based host clock used by audio.
       const captureTsUs = Number.isFinite(sourceFrame.timestamp) && sourceFrame.timestamp >= 0
         ? sourceFrame.timestamp
-        : performance.now() * 1000;
+        : hostClockUs();
       if (!shouldAcceptSourceTimestamp(captureTsUs)) return;
-      const rawTimestampUs = performance.now() * 1000;
+      const rawTimestampUs = hostClockUs();
       const timestampUs = nextTimestampUs(rawTimestampUs);
 
       let frame;
@@ -1964,11 +1974,10 @@
     let adaptiveEnabled = true;
     const audioSources = new Set();
 
-    // Shared A/V timeline: packet timestamps are host performance.now-based
-    // microseconds. A stable performance.now timeline (streamTimestamp +
-    // syncBaseOffsetMs + playbackDelayMs) drives video directly, while audio
-    // schedules against the same timeline through a smoothed mapping into the
-    // AudioContext clock.
+    // Shared A/V timeline: packet timestamps are host epoch-based microseconds.
+    // A stable performance.now timeline (streamTimestamp + syncBaseOffsetMs +
+    // playbackDelayMs) drives video directly, while audio schedules against the
+    // same timeline through a smoothed mapping into the AudioContext clock.
     //
     // Each viewer starts with a small playback hold and grows it in 33ms steps
     // when its own connection cannot keep up. A 5s observation window weights
@@ -2001,6 +2010,11 @@
     const DECAY_AUDIO_SAFETY_MS = 20;
     const VIDEO_RENDER_LEAD_MS = 8;
     const VIDEO_STALL_LATE_MS = 25;
+    const PERCEIVED_LATENCY_WINDOW_MS = 2000;
+    const PERCEIVED_LATENCY_UI_MS = 250;
+    const LATENCY_DOT_GREEN_MS = PLAYBACK_DELAY_START_MS;
+    const LATENCY_DOT_RED_MS = PLAYBACK_DELAY_MAX_MS;
+    const EPOCH_TIMESTAMP_MIN_MS = 1e11;
     // Must comfortably exceed the maximum adaptive delay at 60 fps (~15
     // frames at 250ms); otherwise steady-state arrivals evict frames before
     // their due time.
@@ -2019,6 +2033,12 @@
     const AUDIO_FADE_IN_SEC = 0.005;
 
     let playbackDelayMs = PLAYBACK_DELAY_START_MS;
+    let perceivedLatencyMs = null;
+    let perceivedLatencySamples = [];
+    let perceivedLatencyLastUiMs = -Infinity;
+    const viewerClockOriginMs = Number.isFinite(performance.timeOrigin) && performance.timeOrigin > 0
+      ? performance.timeOrigin
+      : Date.now() - performance.now();
     const adaptiveWindow = {
       active: false,
       startPerfMs: 0,
@@ -2117,33 +2137,81 @@
       );
     }
 
-    function updateDelayIndicator() {
+    function updateLatencyIndicator() {
+      if (!Number.isFinite(perceivedLatencyMs)) {
+        delayDot.style.backgroundColor = 'rgba(148, 163, 184, 0.7)';
+        delayDot.title = 'Perceived latency: —';
+        delayDot.setAttribute('aria-label', 'Perceived latency: —');
+        delayDot.dataset.latencyMs = '';
+        return;
+      }
+      const shownMs = Math.round(perceivedLatencyMs);
       const ratio = Math.max(0, Math.min(1,
-        (playbackDelayMs - PLAYBACK_DELAY_START_MS)
-          / (PLAYBACK_DELAY_MAX_MS - PLAYBACK_DELAY_START_MS)));
+        (shownMs - LATENCY_DOT_GREEN_MS)
+          / (LATENCY_DOT_RED_MS - LATENCY_DOT_GREEN_MS)));
       const hue = Math.round(120 * (1 - ratio));
-      const label = 'Playback delay: ' + playbackDelayMs + ' ms';
+      const label = 'Perceived latency: ' + shownMs + ' ms';
       delayDot.style.backgroundColor = 'hsl(' + hue + ', 78%, 52%)';
       delayDot.title = label;
       delayDot.setAttribute('aria-label', label);
-      delayDot.dataset.delayMs = String(playbackDelayMs);
+      delayDot.dataset.latencyMs = String(shownMs);
+    }
+
+    function resetPerceivedLatency() {
+      perceivedLatencyMs = null;
+      perceivedLatencySamples = [];
+      perceivedLatencyLastUiMs = -Infinity;
+      updateLatencyIndicator();
+    }
+
+    function recordPerceivedLatency(timestampUs, observedAt) {
+      if (!Number.isFinite(timestampUs) || timestampUs < 0) return;
+      const tsMs = timestampUs / 1000;
+      let ageMs;
+      if (tsMs >= EPOCH_TIMESTAMP_MIN_MS) {
+        // Host and viewer system clocks are expected to be wall-clock
+        // synchronized; this measures timestamp-to-display age directly.
+        ageMs = viewerClockOriginMs + observedAt - tsMs;
+      } else if (syncBaseOffsetMs !== null) {
+        // Compatibility for older hosts that stamped performance.now():
+        // report the observed timeline delay above the calibrated baseline.
+        ageMs = observedAt - (tsMs + syncBaseOffsetMs);
+      } else {
+        return;
+      }
+      if (!Number.isFinite(ageMs)) return;
+      ageMs = Math.max(0, ageMs);
+      perceivedLatencySamples.push({ at: observedAt, ms: ageMs });
+      const cutoff = observedAt - PERCEIVED_LATENCY_WINDOW_MS;
+      while (perceivedLatencySamples.length && perceivedLatencySamples[0].at < cutoff) {
+        perceivedLatencySamples.shift();
+      }
+      if (observedAt - perceivedLatencyLastUiMs < PERCEIVED_LATENCY_UI_MS) return;
+      const sorted = perceivedLatencySamples.map((sample) => sample.ms).sort((a, b) => a - b);
+      if (!sorted.length) return;
+      perceivedLatencyMs = sorted[Math.floor(sorted.length / 2)];
+      perceivedLatencyLastUiMs = observedAt;
+      updateLatencyIndicator();
     }
 
     function updateAdaptiveToggle() {
+      adaptiveButton.textContent = (adaptiveEnabled ? 'Auto ' : 'Fixed ') + playbackDelayMs + 'ms';
       adaptiveButton.setAttribute('aria-pressed', adaptiveEnabled ? 'true' : 'false');
       adaptiveButton.title = adaptiveEnabled
-        ? 'Adaptive playback delay: on (70–250 ms); click to fix at 70 ms'
-        : 'Adaptive playback delay: off; fixed at 70 ms';
+        ? 'Adaptive playback delay: on, currently ' + playbackDelayMs
+          + ' ms (70–250 ms); click to fix at 70 ms'
+        : 'Adaptive playback delay: off; fixed at ' + playbackDelayMs
+          + ' ms; click to re-enable';
       adaptiveButton.setAttribute('aria-label', adaptiveEnabled
-        ? 'Disable adaptive playback delay'
-        : 'Enable adaptive playback delay');
+        ? 'Disable adaptive playback delay, currently ' + playbackDelayMs + ' ms'
+        : 'Enable adaptive playback delay, fixed at ' + playbackDelayMs + ' ms');
     }
 
     function lowerPlaybackDelayTo(nextDelayMs, restartAdaptiveWindow, now = performance.now()) {
       const clamped = Math.max(PLAYBACK_DELAY_START_MS, Math.min(PLAYBACK_DELAY_MAX_MS, nextDelayMs));
       if (clamped >= playbackDelayMs) return false;
       playbackDelayMs = clamped;
-      updateDelayIndicator();
+      updateAdaptiveToggle();
       // Lowering the shared timeline moves audio earlier. Drop already-scheduled
       // nodes so the next decoded packet starts on the new timeline instead of
       // overlapping the old one.
@@ -2182,7 +2250,7 @@
         return;
       }
       playbackDelayMs = Math.min(PLAYBACK_DELAY_MAX_MS, playbackDelayMs + PLAYBACK_DELAY_STEP_MS);
-      updateDelayIndicator();
+      updateAdaptiveToggle();
       // Existing audio sources remain scheduled on the old timeline. Treat the
       // next audio packet as a new segment on the enlarged timeline, creating a
       // controlled short gap rather than moving already-playing nodes.
@@ -2308,6 +2376,7 @@
       syncEarlySincePerfMs = null;
       syncEarlyMaxOffsetMs = null;
       stopScheduledAudio();
+      resetPerceivedLatency();
       // Preserve playbackDelayMs and the adaptive toggle across reconnects;
       // a page refresh restores the default adaptive mode at 70ms.
       resetAdaptiveWindow();
@@ -2854,16 +2923,18 @@
         canvas.width = decoderConfig.width;
         canvas.height = decoderConfig.height;
       }
+      const now = Number.isFinite(observedAt) ? observedAt : performance.now();
+      const frameTimestampUs = current.timestamp;
       try {
         ctx.drawImage(current, 0, 0, canvas.width, canvas.height);
       } catch (_) {}
       try { current.close(); } catch (_) {}
+      recordPerceivedLatency(frameTimestampUs, now);
       firstFrameRendered = true;
       framesRendered++;
       if (lastStatus && lastStatus.live) hideOverlay();
       updateFps();
       if (fpsEstimate > 0) smallStatus.textContent = fpsEstimate + ' fps decoded';
-      const now = Number.isFinite(observedAt) ? observedAt : performance.now();
       if (!adaptiveWindow.active) {
         if (!adaptiveEnabled) return;
         // Do not charge initial sync calibration, cached-GOP replay, or
@@ -3267,7 +3338,7 @@
     updatePlayButton();
     updateAudioButton();
     updateAdaptiveToggle();
-    updateDelayIndicator();
+    updateLatencyIndicator();
     connectViewer(false);
   }
 })();

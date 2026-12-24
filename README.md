@@ -51,8 +51,9 @@ The static host/viewer page is available at
   are filled with real silence so encoded samples stay aligned with the host
   clock. Microphone capture is not implemented.
 * **A/V synchronization**: host video frames and audio buffers are stamped from
-  one shared `performance.now()`-based clock; audio sample count is kept aligned
-  with that clock. Viewers derive a stable playback timeline from stream
+  one shared epoch-based monotonic clock (`performance.timeOrigin +
+  performance.now()`); audio sample count is kept aligned with that clock.
+  Viewers derive a stable playback timeline from stream
   timestamps plus a per-viewer adaptive playback delay. Each viewer starts at a
   70ms hold and raises it independently in 33ms steps (up to 250ms) when its
   own connection needs more jitter slack. After the initial one-second sync
@@ -90,10 +91,15 @@ The static host/viewer page is available at
   decoded with WebCodecs `AudioDecoder` and scheduled via Web Audio on the same
   timeline; decoding continues while muted so timing evidence remains available.
   Viewers start muted; the bottom playback bar provides play/pause, mute and a
-  volume slider, plus fullscreen. A small bottom-left dot shows the current
-  adaptive delay, shifting from green at 70ms to red at 250ms with the exact
-  value on hover. No external JS/CSS/fonts are used. Viewers automatically
-  reconnect with backoff and recover from the cached GOP/keyframe.
+  volume slider, plus fullscreen. A small bottom-left dot shows measured
+  capture-to-display perceived latency (median timestamp-to-display age over
+  the last 2s, assuming host and viewer system clocks are reasonably
+  synchronized), shifting from green at 70ms to red at 250ms with the exact
+  value on hover. The adaptive toggle shows the active delay while Auto is
+  enabled (for example `Auto 103ms`) and `Fixed 70ms` when disabled. No
+  external JS/CSS/fonts are
+  used. Viewers automatically reconnect with backoff and recover from the
+  cached GOP/keyframe.
 * The host and viewer UI is a single self-contained page: `web/index.html`. The
   server serves it at `/` (embedded in the binary), and the same file can be hosted
   anywhere else statically, including the GitHub Pages copy at
@@ -244,8 +250,9 @@ WebSocket endpoint: `/ws`
   * Frame (type `2`): `[2][u8 flags (bit0 = keyframe)][u64 timestamp_us][u32 data_len][AVCC bytes]`
   * Audio config (type `3`): `[3][u32 sample_rate][u32 channels][u32 description_len][description bytes]`
   * Audio packet (type `4`): `[4][u64 timestamp_us][u32 data_len][Opus bytes]`
-  * Frame and audio timestamps are microseconds on the same host clock (the host
-    page's `performance.now()`), so viewers can align the two streams.
+  * Frame and audio timestamps are microseconds on the same host epoch-based
+    monotonic clock (`performance.timeOrigin + performance.now()`), so viewers
+    can align the two streams and measure capture-to-display latency.
 * Host text `{"type":"stop"}` clears the live stream while keeping the host
   connected; host disconnect also clears it.
 * HTTP: `GET /` and `GET /index.html` serve the page; `GET /api/status` returns
@@ -345,8 +352,8 @@ to reduce frame rate first, quality second, and never give up latency.
   behavior change to decide before adopting this engine.
 - Use 10ms Opus packets with a small AudioWorklet buffer adjusting speed by at
   most 0.5%; let audio trail video by up to 60ms rather than delaying video.
-- Show perceived latency (p50/p95) and freezes in the HUD, with green meaning
-  ≤100ms, instead of only showing the adaptive hold.
+- Extend the single measured-latency dot to p95 and add freeze indicators in
+  the HUD, with green meaning ≤100ms.
 
 ### UDP path (WebTransport)
 
