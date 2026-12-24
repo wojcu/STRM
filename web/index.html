@@ -1748,7 +1748,9 @@
     const PLAYBACK_DELAY_MS = 180;
     const VIDEO_RENDER_LEAD_MS = 8;
     const VIDEO_STALE_DROP_MS = 400;
-    const VIDEO_QUEUE_LIMIT = 10;
+    // Must comfortably exceed PLAYBACK_DELAY_MS at 60 fps (~12 frames);
+    // otherwise steady-state arrivals evict frames before their due time.
+    const VIDEO_QUEUE_LIMIT = 30;
     const AUDIO_RETARGET_DISCONTINUITY_SEC = 0.5;
     const AUDIO_LATE_DROP_SEC = 0.03;
     const AUDIO_OVERLAP_DROP_SEC = 0.01;
