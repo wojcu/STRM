@@ -39,8 +39,11 @@ The static host/viewer page is available at
   `MediaStreamTrackProcessor` fall back to preview-driven frame callbacks.
 * **Host audio** uses the audio track returned by `getDisplayMedia()` (enable
   “Share audio” in the browser picker when offered for the selected source).
-  It is encoded to Opus with WebCodecs `AudioEncoder` and relayed as independent
-  packets. Microphone capture is not implemented.
+  Voice-call processing (echo cancellation, noise suppression, automatic gain
+  control) is explicitly disabled on the capture, and audio is encoded with
+  Opus configured for music (`application: "audio"`, `signal: "music"`, no DTX
+  or FEC, 192 kbps stereo / 96 kbps mono) and relayed as independent packets.
+  Microphone capture is not implemented.
 * **Server relay**: a small Rust (axum/tokio) server authenticates the single host
   connection with the generated token, fans out H.264 frames and Opus audio packets
   over WebSocket to all viewers, caches the latest video/audio config and GOP so

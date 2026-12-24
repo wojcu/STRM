@@ -947,25 +947,51 @@
       const sr = Number(sampleRate) || 48000;
       const ch = Math.max(1, Math.min(2, Number(channels) || 1));
       const generation = ++audioEncoderGen;
-      let newEncoder;
-      try {
-        newEncoder = new AudioEncoder({
-          output: (chunk, metadata) => onAudioEncodedChunk(chunk, metadata, generation),
-          error: (error) => {
-            if (generation !== audioEncoderGen) return;
-            showHostError('Audio encoder error: ' + (error && error.message ? error.message : error));
-            stopAudio();
+      const baseConfig = {
+        codec: 'opus',
+        sampleRate: sr,
+        numberOfChannels: ch,
+        bitrate: ch > 1 ? 192000 : 96000,
+      };
+      const configs = [
+        {
+          ...baseConfig,
+          opus: {
+            format: 'opus',
+            application: 'audio',
+            signal: 'music',
+            complexity: 10,
+            frameDuration: 20000,
+            packetlossperc: 0,
+            useinbandfec: false,
+            usedtx: false,
           },
-        });
-        newEncoder.configure({
-          codec: 'opus',
-          sampleRate: sr,
-          numberOfChannels: ch,
-          bitrate: ch > 1 ? 128000 : 64000,
-        });
-      } catch (error) {
-        try { if (newEncoder && newEncoder.state !== 'closed') newEncoder.close(); } catch (_) {}
-        showHostError('Could not initialize audio encoder: ' + (error && error.message ? error.message : error));
+        },
+        baseConfig,
+      ];
+      let newEncoder = null;
+      let lastError = null;
+      for (const config of configs) {
+        let candidate = null;
+        try {
+          candidate = new AudioEncoder({
+            output: (chunk, metadata) => onAudioEncodedChunk(chunk, metadata, generation),
+            error: (error) => {
+              if (generation !== audioEncoderGen) return;
+              showHostError('Audio encoder error: ' + (error && error.message ? error.message : error));
+              stopAudio();
+            },
+          });
+          candidate.configure(config);
+          newEncoder = candidate;
+          break;
+        } catch (error) {
+          lastError = error;
+          try { if (candidate && candidate.state !== 'closed') candidate.close(); } catch (_) {}
+        }
+      }
+      if (!newEncoder) {
+        showHostError('Could not initialize audio encoder: ' + (lastError && lastError.message ? lastError.message : lastError));
         return false;
       }
       audioEncoder = newEncoder;
@@ -1408,10 +1434,21 @@
       // Capture at native resolution and up to 60 fps so frame rate,
       // resolution, and bitrate can be changed without restarting capture.
       const videoConstraints = { frameRate: { ideal: 60, max: 60 } };
+      // Display audio is usually music/application sound. Disable the
+      // voice-call processing (AGC, noise suppression, echo cancellation)
+      // which otherwise pumps the level depending on speech/music content.
+      const audioConstraints = {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        voiceIsolation: false,
+        channelCount: { ideal: 2 },
+        sampleRate: { ideal: 48000 },
+      };
 
       let stream;
       try {
-        stream = await navigator.mediaDevices.getDisplayMedia({ video: videoConstraints, audio: true });
+        stream = await navigator.mediaDevices.getDisplayMedia({ video: videoConstraints, audio: audioConstraints });
       } catch (error) {
         starting = false;
         updateHostUi();
@@ -1432,6 +1469,11 @@
         return;
       }
       const audioTrack = stream.getAudioTracks()[0] || null;
+      if (audioTrack && typeof audioTrack.applyConstraints === 'function') {
+        try {
+          await audioTrack.applyConstraints(audioConstraints);
+        } catch (_) {}
+      }
 
       hostPreview.srcObject = stream;
       try {
