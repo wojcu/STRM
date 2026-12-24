@@ -104,8 +104,8 @@ The static host/viewer page is available at
   volume slider, plus fullscreen. A small bottom-left dot shows measured
   capture-to-display perceived latency (median timestamp-to-display age over
   the last 2s, assuming host and viewer system clocks are reasonably
-  synchronized), shifting from green at 33ms or below to red at 267ms with the
-  exact value on hover. The adaptive toggle shows the active delay while Auto is
+  synchronized), remaining green at 100ms or below and shifting to red at 350ms
+  with the exact value on hover. The adaptive toggle shows the active delay while Auto is
   enabled (for example `Auto 100ms`) and `Fixed 0ms` when disabled. No
   external JS/CSS/fonts are
   used. Viewers automatically reconnect with backoff and recover from the

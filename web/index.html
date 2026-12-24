@@ -2021,8 +2021,8 @@
     const VIDEO_STALL_LATE_MS = 25;
     const PERCEIVED_LATENCY_WINDOW_MS = 2000;
     const PERCEIVED_LATENCY_UI_MS = 250;
-    const LATENCY_DOT_GREEN_MS = ADAPTIVE_STAGES_MS[0];
-    const LATENCY_DOT_RED_MS = PLAYBACK_DELAY_MAX_MS;
+    const LATENCY_DOT_GREEN_MS = 100;
+    const LATENCY_DOT_RED_MS = 350;
     const EPOCH_TIMESTAMP_MIN_MS = 1e11;
     // Must comfortably exceed the maximum adaptive delay at 60 fps (~17
     // frames at 267ms); otherwise steady-state arrivals evict frames before
