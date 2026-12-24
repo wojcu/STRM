@@ -254,17 +254,21 @@
   }
   .btn.icon { padding: 7px 11px; font-size: 12px; background: rgba(12, 16, 24, 0.78); border-color: rgba(255, 255, 255, 0.14); color: #e2e8f0; }
   .hud-status { display: flex; align-items: center; gap: 8px; min-height: 18px; }
-  #viewer-status-small { color: var(--muted); font-size: 12px; }
+  #viewer-status-small { color: var(--muted); font-size: 12px; white-space: nowrap; }
   .delay-dot {
     width: 10px;
     height: 10px;
     flex: 0 0 auto;
+    padding: 0;
+    border: 0;
+    appearance: none;
     border-radius: 50%;
     background: hsl(120, 78%, 52%);
     box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.35), 0 0 0 3px rgba(255, 255, 255, 0.14);
-    cursor: help;
+    cursor: pointer;
     transition: background-color 0.25s ease;
   }
+  .delay-dot:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
   .player-controls {
     display: flex;
     align-items: center;
@@ -416,8 +420,8 @@
     </div>
     <div class="hud hud-bottom">
       <div class="hud-status">
-        <span id="viewer-delay-dot" class="delay-dot" title="Perceived latency: —" aria-label="Perceived latency: —" role="img"></span>
-        <span id="viewer-status-small" class="hud-meta"></span>
+        <button id="viewer-delay-dot" class="delay-dot" type="button" title="Perceived latency: —" aria-label="Perceived latency: —" aria-expanded="false" aria-controls="viewer-status-small"></button>
+        <span id="viewer-status-small" class="hud-meta" hidden></span>
       </div>
       <div class="player-controls" role="group" aria-label="Playback controls">
         <button id="viewer-play" class="btn icon player-btn" type="button" title="Play stream" aria-label="Play stream" disabled>
@@ -1972,6 +1976,7 @@
     let syncEarlyMaxOffsetMs = null;
     let paused = false;
     let adaptiveEnabled = true;
+    let viewerDetailsOpen = false;
     const audioSources = new Set();
 
     // Shared A/V timeline: packet timestamps are host epoch-based microseconds.
@@ -2148,12 +2153,34 @@
       );
     }
 
+    function updateStatusDetails() {
+      delayDot.setAttribute('aria-expanded', viewerDetailsOpen ? 'true' : 'false');
+      if (!viewerDetailsOpen) {
+        smallStatus.textContent = '';
+        smallStatus.hidden = true;
+        return;
+      }
+      smallStatus.hidden = false;
+      if (!lastStatus || !lastStatus.live || !firstFrameRendered) {
+        smallStatus.textContent = lastStatus && lastStatus.host_connected
+          ? 'Waiting for stream…'
+          : 'No active stream';
+        return;
+      }
+      const fpsText = (fpsEstimate > 0 ? fpsEstimate : '—') + ' fps decoded';
+      const latencyText = Number.isFinite(perceivedLatencyMs)
+        ? Math.round(perceivedLatencyMs) + ' ms perceived latency'
+        : '— ms perceived latency';
+      smallStatus.textContent = (paused ? 'Paused · ' : '') + fpsText + ' · ' + latencyText;
+    }
+
     function updateLatencyIndicator() {
       if (!Number.isFinite(perceivedLatencyMs)) {
         delayDot.style.backgroundColor = 'rgba(148, 163, 184, 0.7)';
         delayDot.title = 'Perceived latency: —';
         delayDot.setAttribute('aria-label', 'Perceived latency: —');
         delayDot.dataset.latencyMs = '';
+        updateStatusDetails();
         return;
       }
       const shownMs = Math.round(perceivedLatencyMs);
@@ -2166,6 +2193,7 @@
       delayDot.title = label;
       delayDot.setAttribute('aria-label', label);
       delayDot.dataset.latencyMs = String(shownMs);
+      updateStatusDetails();
     }
 
     function resetPerceivedLatency() {
@@ -2973,7 +3001,7 @@
         framesRendered = 0;
         fpsWindowStart = now;
         if (!paused && firstFrameRendered && lastStatus && lastStatus.live) {
-          smallStatus.textContent = fpsEstimate + ' fps decoded';
+          updateStatusDetails();
         }
       }
     }
@@ -2994,7 +3022,7 @@
       framesRendered++;
       if (lastStatus && lastStatus.live) hideOverlay();
       updateFps();
-      if (fpsEstimate > 0) smallStatus.textContent = fpsEstimate + ' fps decoded';
+      updateStatusDetails();
       if (!adaptiveWindow.active) {
         if (!adaptiveEnabled) return;
         // Do not charge initial sync calibration, cached-GOP replay, or
@@ -3105,13 +3133,11 @@
         // Discard queued decoded/encoded audio so resume starts on the
         // current live timeline instead of replaying pre-pause packets.
         resetAudioDecoder();
-        if (firstFrameRendered) smallStatus.textContent = 'Paused';
+        updateStatusDetails();
       } else {
         framesRendered = 0;
         fpsWindowStart = performance.now();
-        if (lastStatus && lastStatus.live) {
-          smallStatus.textContent = '';
-        }
+        updateStatusDetails();
         if (pendingFrame) {
           const frame = pendingFrame;
           pendingFrame = null;
@@ -3162,14 +3188,13 @@
           showOverlay('Waiting for video…', '', true);
         } else {
           hideOverlay();
-          if (paused) smallStatus.textContent = 'Paused';
         }
         updatePlayButton();
+        updateStatusDetails();
       } else {
         paused = false;
         firstFrameRendered = false;
         fpsEstimate = 0;
-        smallStatus.textContent = '';
         resetPlaybackSync();
         resetAudioState();
         setViewerPill(message.host_connected ? 'Standby' : 'Offline', false, false);
@@ -3179,6 +3204,7 @@
           : 'Waiting for host…';
         showOverlay(title, 'The stream will start automatically.', true);
         updatePlayButton();
+        updateStatusDetails();
       }
     }
 
@@ -3219,7 +3245,6 @@
       resetAudioState();
       firstFrameRendered = false;
       videoInfo.textContent = '';
-      smallStatus.textContent = '';
       setViewerPill('Unauthorized', false, false);
       livePill.classList.add('unauthorized');
       showOverlay(
@@ -3228,6 +3253,7 @@
         false,
       );
       updatePlayButton();
+      updateStatusDetails();
     }
 
     function connectViewer(immediate) {
@@ -3282,6 +3308,7 @@
         setViewerPill('Connecting', false, true);
         showOverlay('Connected', 'Waiting for stream…', true);
         updatePlayButton();
+        updateStatusDetails();
       };
 
       ws.onmessage = (event) => {
@@ -3309,6 +3336,7 @@
         resetAudioState();
         firstFrameRendered = false;
         updatePlayButton();
+        updateStatusDetails();
         if (viewerAuthFailed) return;
         if (wasOpen) {
           setViewerPill('Reconnecting', false, true);
@@ -3342,6 +3370,11 @@
 
     adaptiveButton.addEventListener('click', () => {
       setAdaptivePlaybackEnabled(!adaptiveEnabled);
+    });
+
+    delayDot.addEventListener('click', () => {
+      viewerDetailsOpen = !viewerDetailsOpen;
+      updateStatusDetails();
     });
 
     audioButton.addEventListener('click', async () => {
@@ -3421,6 +3454,7 @@
     updateAudioButton();
     updateAdaptiveToggle();
     updateLatencyIndicator();
+    updateStatusDetails();
     connectViewer(false);
   }
 })();

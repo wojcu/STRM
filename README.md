@@ -105,7 +105,9 @@ The static host/viewer page is available at
   capture-to-display perceived latency (median timestamp-to-display age over
   the last 2s, assuming host and viewer system clocks are reasonably
   synchronized), remaining green at 100ms or below and shifting to red at 350ms
-  with the exact value on hover. The adaptive toggle shows the active delay while Auto is
+  with the exact value on hover. Only the dot is shown by default; clicking it
+  expands text beside it with the exact decoded fps and perceived latency
+  (and clicking again collapses it). The adaptive toggle shows the active delay while Auto is
   enabled (for example `Auto 100ms`) and `Fixed 0ms` when disabled. No
   external JS/CSS/fonts are
   used. Viewers automatically reconnect with backoff and recover from the
