@@ -1970,8 +1970,7 @@
     let syncBaseOffsetMs = null;
     let syncMaxTsMs = -Infinity;
     let syncLockedAtPerfMs = 0;
-    let syncEarlySincePerfMs = null;
-    let syncEarlyMaxOffsetMs = null;
+    let syncRecentOffsets = [];
     let paused = false;
     let adaptiveEnabled = true;
     let viewerDetailsOpen = false;
@@ -2038,8 +2037,15 @@
     // otherwise permanently inflate playback latency and let Auto's decoded
     // queue grow far beyond the configured playback delay. Late media is
     // drawn late or dropped while the bounded adaptive delay absorbs jitter.
-    const SYNC_REBASE_HOLD_MS = 2000;
-    const SYNC_EARLY_THRESHOLD_MS = -40;
+    //
+    // Re-anchoring uses a rolling window and a low percentile so a single
+    // unusually fast packet cannot move the clock, while an established faster
+    // path lowers it promptly instead of stepping down over several long holds.
+    const SYNC_REBASE_WINDOW_MS = 1000;
+    const SYNC_REBASE_MIN_WINDOW_MS = 500;
+    const SYNC_REBASE_MIN_SAMPLES = 8;
+    const SYNC_REBASE_THRESHOLD_MS = 40;
+    const SYNC_REBASE_PERCENTILE = 0.2;
     const AUDIO_LATE_DROP_SEC = 0.03;
     const AUDIO_GAP_THRESHOLD_SEC = 0.02;
     const AUDIO_OVERLAP_TOLERANCE_SEC = 0.03;
@@ -2425,8 +2431,7 @@
       syncBaseOffsetMs = null;
       syncMaxTsMs = -Infinity;
       syncLockedAtPerfMs = 0;
-      syncEarlySincePerfMs = null;
-      syncEarlyMaxOffsetMs = null;
+      syncRecentOffsets = [];
       stopScheduledAudio();
       resetPerceivedLatency();
       // Preserve playbackDelayMs, the adaptive stage, and the adaptive toggle
@@ -2555,8 +2560,7 @@
         syncBaseOffsetMs = sampleOffset;
         syncMaxTsMs = tsMs;
         syncLockedAtPerfMs = now + SYNC_SETTLE_MS;
-        syncEarlySincePerfMs = null;
-        syncEarlyMaxOffsetMs = null;
+        syncRecentOffsets = [];
         return;
       }
       // Cached GOP frames on a late join can be up to a keyframe interval
@@ -2573,24 +2577,32 @@
         return;
       }
 
-      const delta = sampleOffset - syncBaseOffsetMs;
-      if (delta < SYNC_EARLY_THRESHOLD_MS) {
-        if (syncEarlySincePerfMs === null) {
-          syncEarlySincePerfMs = now;
-          syncEarlyMaxOffsetMs = sampleOffset;
-        } else if (sampleOffset > syncEarlyMaxOffsetMs) {
-          syncEarlyMaxOffsetMs = sampleOffset;
+      syncRecentOffsets.push({ at: now, offset: sampleOffset });
+      const cutoff = now - SYNC_REBASE_WINDOW_MS;
+      let expired = 0;
+      while (expired < syncRecentOffsets.length && syncRecentOffsets[expired].at < cutoff) {
+        expired++;
+      }
+      if (expired) syncRecentOffsets.splice(0, expired);
+      if (syncRecentOffsets.length < SYNC_REBASE_MIN_SAMPLES) return;
+      if (now - syncRecentOffsets[0].at < SYNC_REBASE_MIN_WINDOW_MS) return;
+      const sortedOffsets = syncRecentOffsets.map((sample) => sample.offset).sort((a, b) => a - b);
+      const candidateOffset = sortedOffsets[
+        Math.floor((sortedOffsets.length - 1) * SYNC_REBASE_PERCENTILE)
+      ];
+      if (syncBaseOffsetMs - candidateOffset > SYNC_REBASE_THRESHOLD_MS) {
+        syncBaseOffsetMs = candidateOffset;
+        // Timing measured against the stale anchor is not reliable evidence
+        // about the connection. Return Auto to its starting stage once the
+        // timeline catches up so startup/backlog catch-up does not leave a
+        // permanent extra delay behind.
+        if (adaptiveEnabled && adaptiveStageIndex !== ADAPTIVE_START_STAGE_INDEX) {
+          adaptiveStageIndex = ADAPTIVE_START_STAGE_INDEX;
+          playbackDelayMs = ADAPTIVE_STAGES_MS[adaptiveStageIndex];
+          updateAdaptiveToggle();
         }
-        if (now - syncEarlySincePerfMs >= SYNC_REBASE_HOLD_MS) {
-          syncBaseOffsetMs = syncEarlyMaxOffsetMs;
-          stopScheduledAudio();
-          resetDecayObservation();
-          syncEarlySincePerfMs = null;
-          syncEarlyMaxOffsetMs = null;
-        }
-      } else {
-        syncEarlySincePerfMs = null;
-        syncEarlyMaxOffsetMs = null;
+        stopScheduledAudio();
+        resetAdaptiveWindow();
       }
     }
 

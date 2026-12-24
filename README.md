@@ -83,11 +83,14 @@ The static host/viewer page is available at
   scheduling lead while skipping the already-late prefix, so a single jank
   cannot poison later packets into repeated overlap or clipping. The timeline
   anchor is the fastest observed arrival (plus the adaptive playback delay) and
-  is only ever re-anchored earlier when packets arrive consistently faster,
-  such as after a slow join. Network congestion never moves the timeline later:
-  delayed media is drawn late or dropped instead of letting the playback clock
-  chase rising latency beyond the adaptive delay ceiling. The same timeline is
-  kept across live reconfiguration and pause/resume.
+  is only ever re-anchored earlier when a rolling 1s window's low-percentile
+  arrival offset is at least 40ms faster, such as after a slow join or startup
+  backlog catch-up. An earlier re-anchor also resets the adaptive window and
+  returns Auto to its starting stage, because stalls measured against the stale
+  anchor are not reliable connection evidence. Network congestion never moves
+  the timeline later: delayed media is drawn late or dropped instead of letting
+  the playback clock chase rising latency beyond the adaptive delay ceiling.
+  The same timeline is kept across live reconfiguration and pause/resume.
 * **Server relay**: a small Rust (axum/tokio) server authenticates the single host
   connection with the generated token, optionally requires a viewer token for
   viewer connections, fans out H.264 frames and Opus audio packets
