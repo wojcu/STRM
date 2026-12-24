@@ -221,7 +221,7 @@
   }
   .hud > * { pointer-events: auto; }
   .hud-top { top: 0; background: linear-gradient(to bottom, rgba(0, 0, 0, 0.55), transparent); }
-  .hud-bottom { bottom: 0; background: linear-gradient(to top, rgba(0, 0, 0, 0.45), transparent); min-height: 42px; }
+  .hud-bottom { bottom: 0; background: linear-gradient(to top, rgba(0, 0, 0, 0.45), transparent); min-height: 42px; align-items: flex-end; }
   .hud-left, .hud-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .live-pill {
     display: inline-flex;
@@ -253,6 +253,39 @@
   }
   .btn.icon { padding: 7px 11px; font-size: 12px; background: rgba(12, 16, 24, 0.78); border-color: rgba(255, 255, 255, 0.14); color: #e2e8f0; }
   #viewer-status-small { color: var(--muted); font-size: 12px; }
+  .player-controls {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 999px;
+    background: rgba(12, 16, 24, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+  }
+  .player-controls .btn.icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 7px 9px;
+    background: transparent;
+    border-color: transparent;
+  }
+  .player-controls .btn.icon:hover:not(:disabled) { background: rgba(255, 255, 255, 0.1); }
+  .player-btn svg { width: 16px; height: 16px; fill: currentColor; display: block; }
+  #viewer-play .icon-play { display: none; }
+  #viewer-play[data-paused="true"] .icon-pause { display: none; }
+  #viewer-play[data-paused="true"] .icon-play { display: block; }
+  #viewer-audio .icon-muted { display: none; }
+  #viewer-audio[data-muted="true"] .icon-volume { display: none; }
+  #viewer-audio[data-muted="true"] .icon-muted { display: block; }
+  .audio-controls { display: flex; align-items: center; gap: 4px; }
+  .volume-slider {
+    width: 92px;
+    margin: 0 4px 0 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+  .volume-slider:disabled { opacity: 0.5; cursor: not-allowed; }
 
   @media (max-width: 640px) {
     .host-wrap { padding: 12px; }
@@ -261,6 +294,8 @@
     .stats-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .controls { grid-template-columns: 1fr; }
     .conn { margin-left: 0; width: 100%; }
+    .hud-bottom { gap: 8px; }
+    .volume-slider { width: 68px; }
   }
 </style>
 </head>
@@ -351,12 +386,26 @@
       </div>
       <div class="hud-right">
         <span class="hud-count"><span id="viewer-count">0</span>&nbsp;watching</span>
-        <button id="viewer-audio" class="btn icon" type="button" title="Toggle audio" hidden>Unmute</button>
-        <button id="viewer-fullscreen" class="btn icon" type="button" title="Toggle fullscreen" hidden>Fullscreen</button>
       </div>
     </div>
     <div class="hud hud-bottom">
       <span id="viewer-status-small" class="hud-meta"></span>
+      <div class="player-controls" role="group" aria-label="Playback controls">
+        <button id="viewer-play" class="btn icon player-btn" type="button" title="Play stream" aria-label="Play stream" disabled>
+          <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+          <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg>
+        </button>
+        <div id="viewer-audio-controls" class="audio-controls" hidden>
+          <button id="viewer-audio" class="btn icon player-btn" type="button" title="Unmute audio" aria-label="Unmute audio" hidden>
+            <svg class="icon-volume" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>
+            <svg class="icon-muted" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.59 3L14 9.41 15.41 8 18 10.59 20.59 8 22 9.41 19.41 12 22 14.59 20.59 16 18 13.41 15.41 16 14 14.59 16.59 12z"/></svg>
+          </button>
+          <input id="viewer-volume" class="volume-slider" type="range" min="0" max="100" step="1" value="100" aria-label="Volume">
+        </div>
+        <button id="viewer-fullscreen" class="btn icon player-btn" type="button" title="Toggle fullscreen" aria-label="Toggle fullscreen" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>
+        </button>
+      </div>
     </div>
   </div>
 </div>
@@ -1611,7 +1660,10 @@
     const videoInfo = $('#viewer-video-info');
     const viewerCountEl = $('#viewer-count');
     const smallStatus = $('#viewer-status-small');
+    const playButton = $('#viewer-play');
+    const audioControls = $('#viewer-audio-controls');
     const audioButton = $('#viewer-audio');
+    const volumeSlider = $('#viewer-volume');
     const fullscreenButton = $('#viewer-fullscreen');
     const stage = $('#stage');
 
@@ -1636,8 +1688,10 @@
     let audioCtx = null;
     let audioGain = null;
     let audioMuted = true;
+    let audioVolume = 1;
     let audioNextTime = 0;
     let audioLastTimestampSec = -1;
+    let paused = false;
     const audioSources = new Set();
 
     const viewerClientId = (() => {
@@ -1698,17 +1752,49 @@
 
     function updateAudioButton() {
       if (!audioConfig) {
+        audioControls.hidden = true;
         audioButton.hidden = true;
+        audioButton.disabled = true;
+        volumeSlider.disabled = true;
         return;
       }
+      audioControls.hidden = false;
       audioButton.hidden = false;
+      audioButton.disabled = false;
+      volumeSlider.disabled = false;
+      volumeSlider.value = String(Math.round(audioVolume * 100));
+      audioButton.dataset.muted = audioMuted ? 'true' : 'false';
+      let label;
       if (audioMuted) {
-        audioButton.textContent = 'Unmute';
+        label = 'Unmute audio';
       } else if (!audioCtx || audioCtx.state !== 'running') {
-        audioButton.textContent = 'Enable audio';
+        label = 'Enable audio';
       } else {
-        audioButton.textContent = 'Mute';
+        label = 'Mute audio';
       }
+      audioButton.title = label;
+      audioButton.setAttribute('aria-label', label);
+      audioButton.setAttribute('aria-pressed', audioMuted ? 'false' : 'true');
+    }
+
+    function applyAudioGain() {
+      if (!audioGain) return;
+      try {
+        audioGain.gain.value = audioMuted ? 0 : audioVolume;
+      } catch (_) {}
+    }
+
+    function isPlaybackLive() {
+      return !!(viewerWsOpen && lastStatus && lastStatus.live);
+    }
+
+    function updatePlayButton() {
+      const live = isPlaybackLive();
+      playButton.disabled = !live;
+      playButton.dataset.paused = paused ? 'true' : 'false';
+      const label = !live ? 'Play stream' : (paused ? 'Resume stream' : 'Pause stream');
+      playButton.title = label;
+      playButton.setAttribute('aria-label', label);
     }
 
     function ensureAudioContext() {
@@ -1718,7 +1804,7 @@
       try {
         audioCtx = new Ctx({ latencyHint: 'interactive' });
         audioGain = audioCtx.createGain();
-        audioGain.gain.value = audioMuted ? 0 : 1;
+        audioGain.gain.value = audioMuted ? 0 : audioVolume;
         audioGain.connect(audioCtx.destination);
         audioCtx.addEventListener('statechange', updateAudioButton);
       } catch (_) {
@@ -1815,7 +1901,7 @@
     }
 
     function decodeAudioPacket(packet) {
-      if (!audioConfig) return;
+      if (!audioConfig || paused) return;
       if (audioDecoder && audioDecoder.decodeQueueSize > 50) {
         try { audioDecoder.close(); } catch (_) {}
         audioDecoder = null;
@@ -1836,7 +1922,7 @@
 
     function scheduleAudio(audioData) {
       try {
-        if (audioMuted) {
+        if (paused || audioMuted) {
           audioNextTime = 0;
           audioLastTimestampSec = -1;
           return;
@@ -1973,10 +2059,33 @@
         fpsEstimate = Math.round((framesRendered * 1000) / elapsed);
         framesRendered = 0;
         fpsWindowStart = now;
-        if (firstFrameRendered && lastStatus && lastStatus.live) {
+        if (!paused && firstFrameRendered && lastStatus && lastStatus.live) {
           smallStatus.textContent = fpsEstimate + ' fps decoded';
         }
       }
+    }
+
+    function renderPendingFrame() {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      const current = pendingFrame;
+      pendingFrame = null;
+      if (!current) return;
+      if (decoderConfig && (canvas.width !== decoderConfig.width || canvas.height !== decoderConfig.height)) {
+        canvas.width = decoderConfig.width;
+        canvas.height = decoderConfig.height;
+      }
+      try {
+        ctx.drawImage(current, 0, 0, canvas.width, canvas.height);
+      } catch (_) {}
+      try { current.close(); } catch (_) {}
+      firstFrameRendered = true;
+      framesRendered++;
+      if (lastStatus && lastStatus.live) hideOverlay();
+      updateFps();
+      if (fpsEstimate > 0) smallStatus.textContent = fpsEstimate + ' fps decoded';
     }
 
     function scheduleRender(frame) {
@@ -1984,26 +2093,31 @@
         try { pendingFrame.close(); } catch (_) {}
       }
       pendingFrame = frame;
-      if (rafId) return;
+      if (paused || rafId) return;
       rafId = requestAnimationFrame(() => {
         rafId = 0;
-        const current = pendingFrame;
-        pendingFrame = null;
-        if (!current) return;
-        if (decoderConfig && (canvas.width !== decoderConfig.width || canvas.height !== decoderConfig.height)) {
-          canvas.width = decoderConfig.width;
-          canvas.height = decoderConfig.height;
-        }
-        try {
-          ctx.drawImage(current, 0, 0, canvas.width, canvas.height);
-        } catch (_) {}
-        try { current.close(); } catch (_) {}
-        firstFrameRendered = true;
-        framesRendered++;
-        if (lastStatus && lastStatus.live) hideOverlay();
-        updateFps();
-        if (fpsEstimate > 0) smallStatus.textContent = fpsEstimate + ' fps decoded';
+        if (!paused) renderPendingFrame();
       });
+    }
+
+    function setPlaybackPaused(next) {
+      if (paused === next) {
+        updatePlayButton();
+        return;
+      }
+      paused = next;
+      if (paused) {
+        stopScheduledAudio();
+        if (firstFrameRendered) smallStatus.textContent = 'Paused';
+      } else {
+        framesRendered = 0;
+        fpsWindowStart = performance.now();
+        if (lastStatus && lastStatus.live) {
+          smallStatus.textContent = '';
+          if (pendingFrame) renderPendingFrame();
+        }
+      }
+      updatePlayButton();
     }
 
     function handleViewerBinary(buffer) {
@@ -2043,8 +2157,11 @@
           showOverlay('Waiting for video…', '', true);
         } else {
           hideOverlay();
+          if (paused) smallStatus.textContent = 'Paused';
         }
+        updatePlayButton();
       } else {
+        paused = false;
         firstFrameRendered = false;
         fpsEstimate = 0;
         smallStatus.textContent = '';
@@ -2055,6 +2172,7 @@
           ? 'Waiting for host to start streaming…'
           : 'Waiting for host…';
         showOverlay(title, 'The stream will start automatically.', true);
+        updatePlayButton();
       }
     }
 
@@ -2112,6 +2230,7 @@
         firstFrameRendered = false;
         setViewerPill('Connecting', false, true);
         showOverlay('Connected', 'Waiting for stream…', true);
+        updatePlayButton();
       };
 
       ws.onmessage = (event) => {
@@ -2138,31 +2257,58 @@
         firstFrameRendered = false;
         setViewerPill('Reconnecting', false, true);
         showOverlay('Connection lost', 'Reconnecting…', true);
+        updatePlayButton();
         scheduleReconnect();
       };
       ws.onerror = () => {};
     }
 
+    playButton.addEventListener('click', () => {
+      if (!isPlaybackLive()) return;
+      setPlaybackPaused(!paused);
+    });
+
     audioButton.addEventListener('click', async () => {
       if (!audioConfig) return;
       if (audioMuted) {
+        if (audioVolume <= 0) audioVolume = 1;
         audioMuted = false;
         const ctx = ensureAudioContext();
         if (ctx && ctx.state !== 'running') {
           try { await ctx.resume(); } catch (_) {}
         }
-        if (audioGain) audioGain.gain.value = 1;
+        applyAudioGain();
         stopScheduledAudio();
       } else if (!audioCtx || audioCtx.state !== 'running') {
         const ctx = ensureAudioContext();
         if (ctx && ctx.state !== 'running') {
           try { await ctx.resume(); } catch (_) {}
         }
+        applyAudioGain();
       } else {
         audioMuted = true;
-        if (audioGain) audioGain.gain.value = 0;
+        stopScheduledAudio();
+        applyAudioGain();
+      }
+      updateAudioButton();
+    });
+
+    volumeSlider.addEventListener('input', async () => {
+      const percent = Math.max(0, Math.min(100, Number(volumeSlider.value) || 0));
+      audioVolume = percent / 100;
+      if (!audioConfig) return;
+      const wasMuted = audioMuted;
+      audioMuted = audioVolume === 0;
+      if (!audioMuted) {
+        const ctx = ensureAudioContext();
+        if (ctx && ctx.state !== 'running') {
+          try { await ctx.resume(); } catch (_) {}
+        }
+        if (wasMuted) stopScheduledAudio();
+      } else {
         stopScheduledAudio();
       }
+      applyAudioGain();
       updateAudioButton();
     });
 
@@ -2191,6 +2337,8 @@
       if (!document.hidden && !viewerWsOpen) connectViewer(true);
     });
 
+    updatePlayButton();
+    updateAudioButton();
     connectViewer(false);
   }
 })();

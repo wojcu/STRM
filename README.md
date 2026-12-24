@@ -47,9 +47,9 @@ The static host/viewer page is available at
   late joiners start immediately, and tracks viewer count and connection state.
 * **Viewer playback** uses WebCodecs `VideoDecoder` and paints frames to a canvas.
   Audio is decoded with WebCodecs `AudioDecoder` and played via Web Audio.
-  Viewers start muted and can enable sound with the **Unmute** button in the
-  viewer HUD. No external JS/CSS/fonts are used. Viewers automatically reconnect
-  with backoff and recover from the cached GOP/keyframe.
+  Viewers start muted; the bottom playback bar provides play/pause, mute and a
+  volume slider, plus fullscreen. No external JS/CSS/fonts are used. Viewers
+  automatically reconnect with backoff and recover from the cached GOP/keyframe.
 * The host and viewer UI is a single self-contained page: `web/index.html`. The
   server serves it at `/` (embedded in the binary), and the same file can be hosted
   anywhere else statically, including the GitHub Pages copy at
