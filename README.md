@@ -77,7 +77,11 @@ The static host/viewer page is available at
   stalls accepted (the toggle is preserved across reconnects and resets to Auto
   at 67ms on page reload). Video renders directly on the smooth
   `performance.now` timeline while audio maps the same timeline into a
-  sample-rate-matched `AudioContext` through a smoothed clock offset. Brief
+  sample-rate-matched `AudioContext` through a smoothed clock offset. Audio
+  buffers are never scheduled in the past: an audio underrun is counted as a
+  stall (allowing adaptive mode to grow the delay) and restarts with a short
+  scheduling lead while skipping the already-late prefix, so a single jank
+  cannot poison later packets into repeated overlap or clipping. Brief
   network stalls are absorbed by dropping late
   media rather than rebasing the timeline; only sustained latency beyond the
   playback ceiling re-anchors playback. The same timeline is kept across live
