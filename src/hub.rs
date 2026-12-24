@@ -67,6 +67,8 @@ struct Client {
     role: Role,
     viewer_key: Option<String>,
     awaiting_keyframe: bool,
+    slow_strikes: u8,
+    congested: bool,
 }
 
 struct Inner {
@@ -77,6 +79,31 @@ struct Inner {
     audio_config_msg: Option<Bytes>,
     gop: VecDeque<Bytes>,
     stream: StreamMeta,
+    host_congested_reported: bool,
+}
+
+const VIEWER_BACKLOG_CONGESTED: usize = 20;
+const VIEWER_BACKLOG_CLEAR: usize = 4;
+const VIEWER_CONGESTION_STRIKES: u8 = 8;
+
+/// Update per-viewer backlog state after a successful send and return true
+/// when the congestion state changed.
+fn note_viewer_progress(client: &mut Client) -> bool {
+    let backlog = VIEWER_QUEUE_CAPACITY.saturating_sub(client.tx.capacity());
+    if backlog >= VIEWER_BACKLOG_CONGESTED {
+        client.slow_strikes = client.slow_strikes.saturating_add(1);
+        if !client.congested && client.slow_strikes >= VIEWER_CONGESTION_STRIKES {
+            client.congested = true;
+            return true;
+        }
+    } else if backlog <= VIEWER_BACKLOG_CLEAR {
+        client.slow_strikes = 0;
+        if client.congested {
+            client.congested = false;
+            return true;
+        }
+    }
+    false
 }
 
 impl Inner {
@@ -146,6 +173,29 @@ impl Inner {
         }
         true
     }
+
+    fn notify_host_congestion_if_changed(&mut self) {
+        let congested = self
+            .clients
+            .values()
+            .any(|c| c.role == Role::Viewer && c.congested);
+        if congested == self.host_congested_reported {
+            return;
+        }
+        self.host_congested_reported = congested;
+        let Some(host_id) = self.host_id else {
+            return;
+        };
+        let Some(host) = self.clients.get(&host_id) else {
+            return;
+        };
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "type": "congestion",
+            "congested": congested,
+        }))
+        .unwrap_or_else(|_| b"{}".to_vec());
+        let _ = host.tx.try_send(Outbound::Text(Bytes::from(payload)));
+    }
 }
 
 pub struct Hub {
@@ -170,6 +220,7 @@ impl Hub {
                 audio_config_msg: None,
                 gop: VecDeque::new(),
                 stream: StreamMeta::default(),
+                host_congested_reported: false,
             }),
             next_id: AtomicU64::new(1),
         }
@@ -187,6 +238,13 @@ impl Hub {
             inner.clients.remove(&old);
         }
         inner.reset_stream();
+        inner.host_congested_reported = false;
+        for client in inner.clients.values_mut() {
+            if client.role == Role::Viewer {
+                client.slow_strikes = 0;
+                client.congested = false;
+            }
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(HOST_QUEUE_CAPACITY);
         inner.clients.insert(
@@ -196,6 +254,8 @@ impl Hub {
                 role: Role::Host,
                 viewer_key: None,
                 awaiting_keyframe: false,
+                slow_strikes: 0,
+                congested: false,
             },
         );
         inner.host_id = Some(id);
@@ -228,6 +288,8 @@ impl Hub {
                 role: Role::Viewer,
                 viewer_key: viewer_key.clone(),
                 awaiting_keyframe: awaiting,
+                slow_strikes: 0,
+                congested: false,
             },
         );
         if let Some(key) = viewer_key {
@@ -259,6 +321,7 @@ impl Hub {
         let mut inner = self.lock();
         if inner.remove_client(id) {
             inner.broadcast_status();
+            inner.notify_host_congestion_if_changed();
         }
     }
 
@@ -297,6 +360,7 @@ impl Hub {
         inner.broadcast_status();
 
         let mut removed = Vec::new();
+        let mut congestion_changed = false;
         for (cid, client) in inner.clients.iter_mut() {
             if client.role != Role::Viewer {
                 continue;
@@ -304,6 +368,8 @@ impl Hub {
             client.awaiting_keyframe = true;
             if client.tx.try_send(Outbound::Binary(data.clone())).is_err() {
                 removed.push(*cid);
+            } else {
+                congestion_changed |= note_viewer_progress(client);
             }
         }
         let removed_any = !removed.is_empty();
@@ -312,6 +378,9 @@ impl Hub {
         }
         if removed_any {
             inner.broadcast_status();
+        }
+        if congestion_changed || removed_any {
+            inner.notify_host_congestion_if_changed();
         }
         Ok(())
     }
@@ -332,12 +401,15 @@ impl Hub {
         }
 
         let mut removed = Vec::new();
+        let mut congestion_changed = false;
         for (cid, client) in inner.clients.iter_mut() {
             if client.role != Role::Viewer {
                 continue;
             }
             if client.tx.try_send(Outbound::Binary(data.clone())).is_err() {
                 removed.push(*cid);
+            } else {
+                congestion_changed |= note_viewer_progress(client);
             }
         }
         let removed_any = !removed.is_empty();
@@ -346,6 +418,9 @@ impl Hub {
         }
         if removed_any {
             inner.broadcast_status();
+        }
+        if congestion_changed || removed_any {
+            inner.notify_host_congestion_if_changed();
         }
         Ok(())
     }
@@ -360,12 +435,15 @@ impl Hub {
         }
 
         let mut removed = Vec::new();
+        let mut congestion_changed = false;
         for (cid, client) in inner.clients.iter_mut() {
             if client.role != Role::Viewer {
                 continue;
             }
             if client.tx.try_send(Outbound::Binary(data.clone())).is_err() {
                 removed.push(*cid);
+            } else {
+                congestion_changed |= note_viewer_progress(client);
             }
         }
         let removed_any = !removed.is_empty();
@@ -374,6 +452,9 @@ impl Hub {
         }
         if removed_any {
             inner.broadcast_status();
+        }
+        if congestion_changed || removed_any {
+            inner.notify_host_congestion_if_changed();
         }
         Ok(())
     }
@@ -407,6 +488,7 @@ impl Hub {
         }
 
         let mut removed = Vec::new();
+        let mut congestion_changed = false;
         for (cid, client) in inner.clients.iter_mut() {
             if client.role != Role::Viewer {
                 continue;
@@ -419,9 +501,12 @@ impl Hub {
                     removed.push(*cid);
                 } else {
                     client.awaiting_keyframe = false;
+                    congestion_changed |= note_viewer_progress(client);
                 }
             } else if client.tx.try_send(Outbound::Binary(data.clone())).is_err() {
                 removed.push(*cid);
+            } else {
+                congestion_changed |= note_viewer_progress(client);
             }
         }
         let removed_any = !removed.is_empty();
@@ -430,6 +515,9 @@ impl Hub {
         }
         if status_changed || removed_any {
             inner.broadcast_status();
+        }
+        if congestion_changed || removed_any {
+            inner.notify_host_congestion_if_changed();
         }
         Ok(())
     }
@@ -746,5 +834,37 @@ mod tests {
         let status: serde_json::Value = serde_json::from_slice(&hub.status_json()).unwrap();
         assert_eq!(status["live"], true);
         assert_eq!(status["width"], 1280);
+    }
+
+    fn congestion_of(rx: &mut mpsc::Receiver<Outbound>) -> Option<bool> {
+        let mut congested = None;
+        for msg in drain(rx) {
+            if let Outbound::Text(t) = msg {
+                let v: serde_json::Value = serde_json::from_slice(&t).unwrap();
+                if v["type"] == "congestion" {
+                    congested = Some(v["congested"].as_bool().unwrap());
+                }
+            }
+        }
+        congested
+    }
+
+    #[test]
+    fn slow_viewer_backlog_reports_congestion_to_host_and_clears() {
+        let hub = Hub::new();
+        let mut host = hub.join_host();
+        let mut viewer = hub.join_viewer(None);
+        hub.apply_config(host.id, config_msg(640, 360, 30)).unwrap();
+        drain(&mut host.rx);
+        for i in 0..40 {
+            hub.publish_frame(host.id, frame_msg(i == 0, i * 1000, &[1, 2, 3]))
+                .unwrap();
+        }
+        assert_eq!(congestion_of(&mut host.rx), Some(true));
+        let _ = drain(&mut viewer.rx);
+        hub.publish_frame(host.id, frame_msg(false, 50_000, &[1]))
+            .unwrap();
+        assert_eq!(congestion_of(&mut host.rx), Some(false));
+        assert!(!drain(&mut viewer.rx).is_empty());
     }
 }

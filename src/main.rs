@@ -370,13 +370,27 @@ async fn main() {
     });
 
     let serve_result = if let Some(config) = tls_config {
-        match axum_server::from_tcp_rustls(listener, config) {
-            Ok(server) => server.handle(handle).serve(app.into_make_service()).await,
+        match axum_server::from_tcp(listener) {
+            Ok(server) => {
+                let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(config)
+                    .acceptor(axum_server::accept::NoDelayAcceptor::new());
+                server
+                    .acceptor(acceptor)
+                    .handle(handle)
+                    .serve(app.into_make_service())
+                    .await
+            }
             Err(error) => Err(error),
         }
     } else {
         match axum_server::from_tcp(listener) {
-            Ok(server) => server.handle(handle).serve(app.into_make_service()).await,
+            Ok(server) => {
+                server
+                    .acceptor(axum_server::accept::NoDelayAcceptor::new())
+                    .handle(handle)
+                    .serve(app.into_make_service())
+                    .await
+            }
             Err(error) => Err(error),
         }
     };

@@ -603,6 +603,12 @@
     let activeControlValues = { fps: '60', maxWidth: '1920', bitrate: '0' };
     let pumpHandle = null;
     let activeCodec = '';
+    let activeEncoderConfig = null;
+    let effectiveBitrate = 0;
+    let adaptiveBitrateTimer = null;
+    let adaptiveViewerCongested = false;
+    let adaptiveRecoverySincePerfMs = 0;
+    let adaptiveLastDownPerfMs = 0;
     let previousViewerCount = 0;
     let encodingActive = false;
 
@@ -728,6 +734,10 @@
             needKeyframe = true;
           }
           previousViewerCount = count;
+        } else if (message.type === 'congestion') {
+          adaptiveViewerCongested = !!message.congested;
+          adaptiveRecoverySincePerfMs = 0;
+          updateAdaptiveBitrate();
         } else if (message.type === 'error') {
           showHostError(message.error || 'Server error');
         }
@@ -736,6 +746,7 @@
         if (hostWs !== ws) return;
         hostWs = null;
         hostWsOpen = false;
+        adaptiveViewerCongested = false;
         setHostConn('Reconnecting…', 'bad');
         scheduleHostReconnect();
       };
@@ -881,6 +892,73 @@
       $('#host-codec').textContent = codecLabel(activeCodec) + (audioActive ? ' + Opus' : '');
     }
 
+    function updateHostBitrateLabel() {
+      const shown = effectiveBitrate || targetBitrate;
+      if (!shown) return;
+      const suffix = targetBitrate && shown < targetBitrate - 1000 ? ' (auto)' : '';
+      $('#host-bitrate').textContent = (shown / 1000000).toFixed(1) + ' Mbps' + suffix;
+    }
+
+    function adaptiveBitrateFloor() {
+      return Math.max(250000, Math.round(targetBitrate * 0.15));
+    }
+
+    function applyAdaptiveBitrate(nextBitrate) {
+      if (!encoder || encoder.state !== 'configured' || !activeEncoderConfig) return false;
+      if (!Number.isFinite(nextBitrate) || nextBitrate <= 0) return false;
+      const nextConfig = { ...activeEncoderConfig, bitrate: Math.round(nextBitrate) };
+      try {
+        // VideoEncoder.configure() can update bitrate in place; force a
+        // keyframe so viewers switch cleanly without a config change.
+        encoder.configure(nextConfig);
+      } catch (_) {
+        return false;
+      }
+      activeEncoderConfig = nextConfig;
+      effectiveBitrate = nextConfig.bitrate;
+      needKeyframe = true;
+      updateHostBitrateLabel();
+      return true;
+    }
+
+    function updateAdaptiveBitrate() {
+      if (!capturing || !encoder || encoder.state !== 'configured' || !activeEncoderConfig) return;
+      const now = performance.now();
+      const hostBacklogged = !!(hostWs && hostWs.readyState === WebSocket.OPEN
+        && hostWs.bufferedAmount > 256 * 1024);
+      const congested = adaptiveViewerCongested || hostBacklogged;
+      if (congested) {
+        adaptiveRecoverySincePerfMs = 0;
+        if (now - adaptiveLastDownPerfMs >= 1500) {
+          const current = effectiveBitrate || targetBitrate;
+          const next = Math.max(adaptiveBitrateFloor(), Math.round(current * 0.7));
+          if (next < current - 5000) applyAdaptiveBitrate(next);
+          adaptiveLastDownPerfMs = now;
+        }
+      } else if (effectiveBitrate < targetBitrate) {
+        if (!adaptiveRecoverySincePerfMs) adaptiveRecoverySincePerfMs = now;
+        if (now - adaptiveRecoverySincePerfMs >= 5000) {
+          const next = Math.min(targetBitrate, Math.round(effectiveBitrate * 1.2));
+          if (next > effectiveBitrate + 5000) applyAdaptiveBitrate(next);
+          adaptiveRecoverySincePerfMs = now;
+        }
+      } else {
+        adaptiveRecoverySincePerfMs = 0;
+      }
+    }
+
+    function startAdaptiveBitrateMonitor() {
+      stopAdaptiveBitrateMonitor();
+      adaptiveBitrateTimer = setInterval(updateAdaptiveBitrate, 500);
+    }
+
+    function stopAdaptiveBitrateMonitor() {
+      if (adaptiveBitrateTimer) {
+        clearInterval(adaptiveBitrateTimer);
+        adaptiveBitrateTimer = null;
+      }
+    }
+
     function toBytes(value) {
       if (!value) return new Uint8Array(0);
       if (value instanceof Uint8Array) return value.slice();
@@ -997,6 +1075,39 @@
       return true;
     }
 
+    function encodeSilence(frames, sampleRate, channels) {
+      if (!audioEncoder || audioEncoder.state !== 'configured' || frames <= 0) return;
+      const data = new Float32Array(frames * channels);
+      let input = null;
+      try {
+        input = new AudioData({
+          format: 'f32-planar',
+          sampleRate,
+          numberOfFrames: frames,
+          numberOfChannels: channels,
+          timestamp: Math.round(audioNextInputTimestampUs),
+          data,
+        });
+        audioEncoder.encode(input);
+        audioNextInputTimestampUs += (frames * 1000000) / sampleRate;
+      } catch (error) {
+        showHostError('Audio encode failed: ' + (error && error.message ? error.message : error));
+      } finally {
+        try { if (input) input.close(); } catch (_) {}
+      }
+    }
+
+    function resetAudioEncoderTimeline() {
+      if (audioEncoder) {
+        try { if (audioEncoder.state !== 'closed') audioEncoder.close(); } catch (_) {}
+      }
+      audioEncoder = null;
+      audioConfigMessage = null;
+      audioConfigNeedsSend = false;
+      audioLastDescription = null;
+      audioNextInputTimestampUs = null;
+    }
+
     function encodeAudioData(frame) {
       if (!audioActive || !capturing) return;
       if (!audioEncoder && !ensureAudioEncoder(frame.sampleRate, frame.numberOfChannels)) return;
@@ -1011,14 +1122,28 @@
         // AudioData timestamps refer to the start of the buffer; the frame is
         // delivered at the end of its buffer window.
         audioNextInputTimestampUs = nowUs - durationUs;
-      } else if (Math.abs((audioNextInputTimestampUs + durationUs) - nowUs) > 500000) {
-        // The track stalled or resumed after a long gap; re-anchor to the
-        // shared host clock so audio does not drift away from video.
-        audioNextInputTimestampUs = nowUs - durationUs;
+      } else {
+        const desiredStartUs = nowUs - durationUs;
+        const driftUs = desiredStartUs - audioNextInputTimestampUs;
+        // Chromium's Opus encoder ignores input timestamps after the first
+        // packet and counts encoded samples instead. Keep that sample timeline
+        // aligned with the shared host clock by feeding real silence for
+        // capture gaps (busy tab, dropped track frames) and dropping frames
+        // if the encoded timeline has run ahead.
+        if (driftUs < -25000) return;
+        if (driftUs > 25000) {
+          if (driftUs > 2000000) {
+            resetAudioEncoderTimeline();
+            if (!ensureAudioEncoder(sampleRate, channels)) return;
+            audioNextInputTimestampUs = desiredStartUs;
+          } else {
+            const silenceFrames = Math.max(1, Math.round((driftUs * sampleRate) / 1000000));
+            encodeSilence(silenceFrames, sampleRate, channels);
+          }
+        }
       }
       const timestampUs = Math.round(audioNextInputTimestampUs);
       audioNextInputTimestampUs += durationUs;
-      if (audioEncoder.encodeQueueSize > 12) return;
 
       const data = new Float32Array(frames * channels);
       const plane = new Float32Array(frames);
@@ -1252,13 +1377,16 @@
       }
     }
 
-    function encodeCurrentFrame() {
+    function encodeCurrentFrame(metadata) {
       if (!encodingActive || !encoder || encoder.state !== 'configured') return;
       if (encoder.encodeQueueSize > 3) return; // drop frame rather than build latency
       if (hostPreview.readyState < 2 || !hostPreview.videoWidth) return;
 
+      const captureTsUs = metadata && typeof metadata.mediaTime === 'number' && Number.isFinite(metadata.mediaTime)
+        ? metadata.mediaTime * 1000000
+        : performance.now() * 1000;
+      if (!shouldAcceptSourceTimestamp(captureTsUs)) return;
       const rawTimestampUs = performance.now() * 1000;
-      if (!shouldAcceptSourceTimestamp(rawTimestampUs)) return;
       const timestampUs = nextTimestampUs(rawTimestampUs);
 
       let frame;
@@ -1282,11 +1410,13 @@
     function encodeTrackFrame(sourceFrame) {
       if (!encodingActive || !encoder || encoder.state !== 'configured') return;
       if (encoder.encodeQueueSize > 3) return;
-      // Use the same performance.now-based clock as audio. Track-intrinsic
-      // video timestamps have an independent epoch and cannot be compared
-      // with audio timestamps directly.
+      // Rate-limit on the frame's capture timestamp, but stamp encoded output
+      // on the shared performance.now clock used by audio.
+      const captureTsUs = Number.isFinite(sourceFrame.timestamp) && sourceFrame.timestamp >= 0
+        ? sourceFrame.timestamp
+        : performance.now() * 1000;
+      if (!shouldAcceptSourceTimestamp(captureTsUs)) return;
       const rawTimestampUs = performance.now() * 1000;
-      if (!shouldAcceptSourceTimestamp(rawTimestampUs)) return;
       const timestampUs = nextTimestampUs(rawTimestampUs);
 
       let frame;
@@ -1341,6 +1471,8 @@
         if (pump.active && encodingActive) {
           fellBack = true;
           pumpHandle = null;
+          lastAcceptedSourceTimestampUs = -1;
+          nextFrameDueUs = -1;
           scheduleNextFrame();
         }
       } finally {
@@ -1507,6 +1639,11 @@
       targetH = height;
       targetFps = fps;
       targetBitrate = bitrate;
+      activeEncoderConfig = picked.config;
+      effectiveBitrate = bitrate;
+      adaptiveViewerCongested = false;
+      adaptiveRecoverySincePerfMs = 0;
+      adaptiveLastDownPerfMs = 0;
       scaleCanvas.width = width;
       scaleCanvas.height = height;
       configMessage = null;
@@ -1550,8 +1687,9 @@
 
       $('#host-output').textContent = width + '×' + height + ' @ ' + fps;
       updateHostCodecLabel();
-      $('#host-bitrate').textContent = (bitrate / 1000000).toFixed(1) + ' Mbps';
+      updateHostBitrateLabel();
       updateHostUi();
+      startAdaptiveBitrateMonitor();
       startPump(track);
     }
 
@@ -1598,6 +1736,10 @@
       targetH = height;
       targetFps = fps;
       targetBitrate = bitrate;
+      activeEncoderConfig = picked.config;
+      effectiveBitrate = bitrate;
+      adaptiveRecoverySincePerfMs = 0;
+      adaptiveLastDownPerfMs = 0;
       keyIntervalFrames = Math.max(1, Math.round(fps));
       frameCounter = 0;
       needKeyframe = true;
@@ -1614,7 +1756,7 @@
 
       $('#host-output').textContent = width + '×' + height + ' @ ' + fps;
       updateHostCodecLabel();
-      $('#host-bitrate').textContent = (bitrate / 1000000).toFixed(1) + ' Mbps';
+      updateHostBitrateLabel();
       showHostError('');
       try {
         if (oldEncoder && oldEncoder.state !== 'closed') oldEncoder.close();
@@ -1628,6 +1770,10 @@
       encodingActive = false;
       settingsApplySeq++;
       encoderGen++;
+      stopAdaptiveBitrateMonitor();
+      activeEncoderConfig = null;
+      effectiveBitrate = 0;
+      adaptiveViewerCongested = false;
       cancelPump();
       stopAudio();
       activeCodec = '';
@@ -1733,27 +1879,38 @@
     let audioGain = null;
     let audioMuted = true;
     let audioVolume = 1;
-    let audioAnchor = null;
     let audioScheduledUntil = 0;
+    let audioCtxOffsetSec = null;
     let syncBaseOffsetMs = null;
     let syncMaxTsMs = -Infinity;
-    let syncLateStreak = 0;
+    let syncLockedAtPerfMs = 0;
+    let syncLateSincePerfMs = null;
+    let syncLateMinOffsetMs = null;
+    let syncEarlySincePerfMs = null;
+    let syncEarlyMaxOffsetMs = null;
     let paused = false;
     const audioSources = new Set();
 
     // Shared A/V timeline: packet timestamps are host performance.now-based
-    // microseconds. Both audio and video are presented at streamTimestamp +
-    // syncBaseOffsetMs + PLAYBACK_DELAY_MS so network/decode jitter is absorbed
-    // and neither stream can drift ahead of the other.
+    // microseconds. A stable performance.now timeline (streamTimestamp +
+    // syncBaseOffsetMs + PLAYBACK_DELAY_MS) drives video directly, while audio
+    // schedules against the same timeline through a smoothed mapping into the
+    // AudioContext clock.
     const PLAYBACK_DELAY_MS = 180;
     const VIDEO_RENDER_LEAD_MS = 8;
-    const VIDEO_STALE_DROP_MS = 400;
+    const VIDEO_STALE_DROP_MS = 60;
     // Must comfortably exceed PLAYBACK_DELAY_MS at 60 fps (~12 frames);
     // otherwise steady-state arrivals evict frames before their due time.
     const VIDEO_QUEUE_LIMIT = 30;
-    const AUDIO_RETARGET_DISCONTINUITY_SEC = 0.5;
+    const SYNC_SETTLE_MS = 1000;
+    const SYNC_LATE_THRESHOLD_MS = PLAYBACK_DELAY_MS - 20;
+    const SYNC_REBASE_HOLD_MS = 2000;
+    const SYNC_EARLY_THRESHOLD_MS = -400;
     const AUDIO_LATE_DROP_SEC = 0.03;
-    const AUDIO_OVERLAP_DROP_SEC = 0.01;
+    const AUDIO_GAP_THRESHOLD_SEC = 0.02;
+    const AUDIO_OVERLAP_TOLERANCE_SEC = 0.03;
+    const AUDIO_START_LEAD_SEC = 0.015;
+    const AUDIO_FADE_IN_SEC = 0.005;
 
     const viewerClientId = (() => {
       const storageKey = 'strm-viewer-client';
@@ -1805,7 +1962,11 @@
       }
       syncBaseOffsetMs = null;
       syncMaxTsMs = -Infinity;
-      syncLateStreak = 0;
+      syncLockedAtPerfMs = 0;
+      syncLateSincePerfMs = null;
+      syncLateMinOffsetMs = null;
+      syncEarlySincePerfMs = null;
+      syncEarlyMaxOffsetMs = null;
       stopScheduledAudio();
     }
 
@@ -1897,59 +2058,98 @@
       return ctx.currentTime + (perfMs - performance.now()) / 1000 - outputLatency;
     }
 
-    function contextTimeToPerfMs(ctxTime) {
-      const ctx = audioCtx;
-      if (!ctx) return NaN;
-      try {
-        const out = typeof ctx.getOutputTimestamp === 'function' ? ctx.getOutputTimestamp() : null;
-        if (out && out.contextTime > 0 && out.performanceTime > 0) {
-          return out.performanceTime + (ctxTime - out.contextTime) * 1000;
-        }
-      } catch (_) {}
-      const outputLatency = Number.isFinite(ctx.outputLatency) && ctx.outputLatency > 0
-        ? ctx.outputLatency
-        : (Number.isFinite(ctx.baseLatency) ? ctx.baseLatency : 0);
-      return performance.now() + (ctxTime - ctx.currentTime) * 1000 + outputLatency * 1000;
+    function updateAudioClockOffset() {
+      const now = performance.now();
+      const mapped = perfMsToContextTime(now);
+      if (!Number.isFinite(mapped)) return;
+      const raw = mapped - now / 1000;
+      if (audioCtxOffsetSec === null) {
+        audioCtxOffsetSec = raw;
+        return;
+      }
+      // Smooth the performance.now -> AudioContext clock mapping. The raw
+      // output timestamp is quantized and jittery; low-pass filtering it keeps
+      // audio scheduling and the video timeline stable while still following
+      // slow clock drift.
+      const error = raw - audioCtxOffsetSec;
+      const step = Math.max(-0.002, Math.min(0.002, error * 0.2));
+      audioCtxOffsetSec += step;
     }
 
-    function rebaseSync(offsetMs) {
-      if (syncBaseOffsetMs !== null && Math.abs(offsetMs - syncBaseOffsetMs) < 1) return;
-      syncBaseOffsetMs = offsetMs;
-      // Already scheduled audio belongs to the old timeline; let the next
-      // packet re-anchor on the new one.
-      stopScheduledAudio();
+    function audioPerfToContextTime(perfMs) {
+      if (audioCtxOffsetSec === null) updateAudioClockOffset();
+      return perfMs / 1000 + (audioCtxOffsetSec === null ? 0 : audioCtxOffsetSec);
     }
 
     function noteStreamTimestamp(tsUs) {
       if (!Number.isFinite(tsUs) || tsUs < 0) return;
+      const now = performance.now();
       const tsMs = tsUs / 1000;
-      const sampleOffset = performance.now() - tsMs;
+      const sampleOffset = now - tsMs;
       if (syncBaseOffsetMs === null) {
         syncBaseOffsetMs = sampleOffset;
         syncMaxTsMs = tsMs;
+        syncLockedAtPerfMs = now + SYNC_SETTLE_MS;
+        syncLateSincePerfMs = null;
+        syncLateMinOffsetMs = null;
+        syncEarlySincePerfMs = null;
+        syncEarlyMaxOffsetMs = null;
         return;
       }
       // Cached GOP frames on a late join can be up to a keyframe interval
       // behind the live edge; never let them define or skew the clock.
       if (tsMs < syncMaxTsMs - 100) return;
       if (tsMs > syncMaxTsMs) syncMaxTsMs = tsMs;
-      const delta = sampleOffset - syncBaseOffsetMs;
-      if (delta > PLAYBACK_DELAY_MS - 55) {
-        // Arrival latency grew so much that the playback buffer is nearly
-        // exhausted. Require a short streak so a single delayed packet does
-        // not yank the shared timeline (and cut audio).
-        syncLateStreak++;
-        if (syncLateStreak >= 4) {
-          syncLateStreak = 0;
-          rebaseSync(sampleOffset);
+
+      if (now < syncLockedAtPerfMs) {
+        // During the settle window choose the fastest arrival (closest to the
+        // live edge), not the first cached GOP frame.
+        if (sampleOffset < syncBaseOffsetMs - 0.5) {
+          syncBaseOffsetMs = sampleOffset;
         }
         return;
       }
-      syncLateStreak = 0;
-      if (delta < -400) {
-        // Packets are arriving far earlier than assumed (for example a late
-        // join seeded the clock with an old cached frame); reduce latency.
-        rebaseSync(sampleOffset);
+
+      const delta = sampleOffset - syncBaseOffsetMs;
+      if (delta > SYNC_LATE_THRESHOLD_MS) {
+        // A brief stall is absorbed by the playback buffer. Only rebase after
+        // sustained lateness, so short hiccups do not add permanent delay or
+        // cut audio.
+        if (syncLateSincePerfMs === null) {
+          syncLateSincePerfMs = now;
+          syncLateMinOffsetMs = sampleOffset;
+        } else if (sampleOffset < syncLateMinOffsetMs) {
+          syncLateMinOffsetMs = sampleOffset;
+        }
+        if (now - syncLateSincePerfMs >= SYNC_REBASE_HOLD_MS) {
+          if (syncLateMinOffsetMs - syncBaseOffsetMs > 40) {
+            syncBaseOffsetMs = syncLateMinOffsetMs;
+            stopScheduledAudio();
+          }
+          syncLateSincePerfMs = null;
+          syncLateMinOffsetMs = null;
+        }
+      } else {
+        syncLateSincePerfMs = null;
+        syncLateMinOffsetMs = null;
+      }
+
+      if (delta < SYNC_EARLY_THRESHOLD_MS) {
+        if (syncEarlySincePerfMs === null) {
+          syncEarlySincePerfMs = now;
+          syncEarlyMaxOffsetMs = sampleOffset;
+        } else if (sampleOffset > syncEarlyMaxOffsetMs) {
+          syncEarlyMaxOffsetMs = sampleOffset;
+        }
+        if (now - syncEarlySincePerfMs >= SYNC_REBASE_HOLD_MS) {
+          syncBaseOffsetMs = syncEarlyMaxOffsetMs;
+          stopScheduledAudio();
+          syncEarlySincePerfMs = null;
+          syncEarlyMaxOffsetMs = null;
+        }
+      } else {
+        syncEarlySincePerfMs = null;
+        syncEarlyMaxOffsetMs = null;
       }
     }
 
@@ -1960,12 +2160,8 @@
     }
 
     function streamTsToPresentPerfMs(tsUs) {
-      const tsMs = tsUs / 1000;
-      if (audioAnchor && audioCtx && audioCtx.state === 'running' && !audioMuted && !paused) {
-        const audioTime = audioAnchor.contextTime + (tsMs - audioAnchor.streamMs) / 1000;
-        const perfMs = contextTimeToPerfMs(audioTime);
-        if (Number.isFinite(perfMs)) return perfMs;
-      }
+      // Keep video on the smooth performance.now timeline; audio scheduling
+      // maps the same timeline into the AudioContext clock separately.
       return streamTsToWallClockPerfMs(tsUs);
     }
 
@@ -1973,13 +2169,28 @@
       if (audioCtx) return audioCtx;
       const Ctx = window.AudioContext || window.webkitAudioContext;
       if (!Ctx) return null;
+      const desiredRate = audioConfig && Number(audioConfig.sampleRate)
+        ? Math.round(Number(audioConfig.sampleRate))
+        : 48000;
       try {
-        audioCtx = new Ctx({ latencyHint: 'interactive' });
+        audioCtx = new Ctx({ sampleRate: desiredRate, latencyHint: 'interactive' });
+      } catch (_) {
+        try {
+          audioCtx = new Ctx({ latencyHint: 'interactive' });
+        } catch (_) {
+          audioCtx = null;
+          audioGain = null;
+          return null;
+        }
+      }
+      audioCtxOffsetSec = null;
+      try {
         audioGain = audioCtx.createGain();
         audioGain.gain.value = audioMuted ? 0 : audioVolume;
         audioGain.connect(audioCtx.destination);
         audioCtx.addEventListener('statechange', updateAudioButton);
       } catch (_) {
+        try { audioCtx.close(); } catch (_) {}
         audioCtx = null;
         audioGain = null;
         return null;
@@ -1988,7 +2199,6 @@
     }
 
     function stopScheduledAudio() {
-      audioAnchor = null;
       audioScheduledUntil = 0;
       for (const source of audioSources) {
         try { source.stop(); } catch (_) {}
@@ -2109,55 +2319,59 @@
           buffer.copyToChannel(plane, ch);
         }
         const tsUs = Math.max(0, Math.round(audioData.timestamp));
-        const tsMs = tsUs / 1000;
         const duration = frames / rate;
-        const targetPerfMs = streamTsToWallClockPerfMs(tsUs);
-        const targetCtxTime = perfMsToContextTime(targetPerfMs);
-        if (!Number.isFinite(targetCtxTime)) return;
-
-        // Drop a stale anchor after a timestamp jump or extreme drift so
-        // the new segment starts on the current timeline.
-        if (audioAnchor) {
-          const predicted = audioAnchor.contextTime + (tsMs - audioAnchor.streamMs) / 1000;
-          if (Math.abs(predicted - targetCtxTime) > AUDIO_RETARGET_DISCONTINUITY_SEC) {
-            stopScheduledAudio();
-          }
-        }
-
-        const audibleNowCtx = perfMsToContextTime(performance.now());
+        updateAudioClockOffset();
+        const audibleNowCtx = performance.now() / 1000 + (audioCtxOffsetSec || 0);
+        const desiredCtx = audioPerfToContextTime(streamTsToWallClockPerfMs(tsUs));
         let when;
-        if (!audioAnchor) {
-          // Ignore stale audio emitted after a pause/backlog rather than
-          // anchoring the video timeline to an old timestamp.
-          if (Number.isFinite(syncMaxTsMs) && tsMs < syncMaxTsMs - 250) {
-            return;
-          }
-          let startCtx = targetCtxTime;
-          if (Number.isFinite(audibleNowCtx) && startCtx < audibleNowCtx + 0.01) {
-            startCtx = audibleNowCtx + 0.02;
-          }
-          audioAnchor = { streamMs: tsMs, contextTime: startCtx };
-          when = startCtx;
+        let segmentStart = false;
+        if (!audioScheduledUntil) {
+          if (desiredCtx + duration < audibleNowCtx - AUDIO_LATE_DROP_SEC) return;
+          when = desiredCtx;
+          if (when < audibleNowCtx + 0.005) when = audibleNowCtx + AUDIO_START_LEAD_SEC;
+          segmentStart = true;
         } else {
-          // Keep a segment sample-accurate relative to its first packet;
-          // video follows the same anchor so AudioContext clock drift cannot
-          // separate the two streams.
-          when = audioAnchor.contextTime + (tsMs - audioAnchor.streamMs) / 1000;
-          if (Number.isFinite(audibleNowCtx) && when < audibleNowCtx - AUDIO_LATE_DROP_SEC) {
-            return;
-          }
-          if (audioScheduledUntil > 0 && when < audioScheduledUntil - AUDIO_OVERLAP_DROP_SEC) {
-            return;
+          const diff = desiredCtx - audioScheduledUntil;
+          if (diff > AUDIO_GAP_THRESHOLD_SEC) {
+            // The previous audio segment ended before this packet's slot
+            // (for example after a stall): resume at the timeline position,
+            // leaving a natural gap instead of shifting the whole clock.
+            if (desiredCtx + duration < audibleNowCtx - AUDIO_LATE_DROP_SEC) return;
+            when = desiredCtx;
+            if (when < audibleNowCtx + 0.005) when = audibleNowCtx + AUDIO_START_LEAD_SEC;
+            segmentStart = true;
+          } else if (diff < -AUDIO_OVERLAP_TOLERANCE_SEC) {
+            if (desiredCtx + duration < audibleNowCtx - AUDIO_LATE_DROP_SEC) return;
+            if (diff < -0.08) {
+              stopScheduledAudio();
+              when = Math.max(desiredCtx, audibleNowCtx + AUDIO_START_LEAD_SEC);
+              segmentStart = true;
+            } else {
+              when = audioScheduledUntil;
+            }
+          } else {
+            // Keep adjacent decoded packets sample-contiguous.
+            when = audioScheduledUntil;
           }
         }
 
         const source = ctx.createBufferSource();
         source.buffer = buffer;
-        source.connect(audioGain);
+        if (segmentStart) {
+          // Short fade-in avoids a click when starting audio mid-waveform
+          // after unmute, join, or recovery.
+          const fade = ctx.createGain();
+          fade.gain.setValueAtTime(0, when);
+          fade.gain.linearRampToValueAtTime(1, when + AUDIO_FADE_IN_SEC);
+          source.connect(fade);
+          fade.connect(audioGain);
+        } else {
+          source.connect(audioGain);
+        }
         source.onended = () => { audioSources.delete(source); };
         audioSources.add(source);
         source.start(when);
-        audioScheduledUntil = Math.max(audioScheduledUntil, when + duration);
+        audioScheduledUntil = when + duration;
       } catch (error) {
         console.warn('STRM audio playback failed:', error);
       } finally {

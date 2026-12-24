@@ -43,18 +43,26 @@ The static host/viewer page is available at
   control) is explicitly disabled on the capture, and audio is encoded with
   Opus configured for music (`application: "audio"`, `signal: "music"`, no DTX
   or FEC, 192 kbps stereo / 96 kbps mono) and relayed as independent packets.
-  Microphone capture is not implemented.
+  Because Chromium's Opus encoder ignores input timestamps after the first
+  packet and counts samples, capture gaps (busy tab or dropped track frames)
+  are filled with real silence so encoded samples stay aligned with the host
+  clock. Microphone capture is not implemented.
 * **A/V synchronization**: host video frames and audio buffers are stamped from
-  one shared `performance.now()`-based clock (audio uses a sample-continuous
-  timeline anchored to that clock). Viewers derive one playback timeline from
-  the stream timestamps plus a small jitter buffer and schedule both canvas
-  rendering and Web Audio against it; while audio is enabled, video follows the
-  audio scheduling anchor so AudioContext clock drift cannot separate them.
-  The same timeline is kept across live reconfiguration and pause/resume.
+  one shared `performance.now()`-based clock; audio sample count is kept aligned
+  with that clock. Viewers derive a stable playback timeline from stream
+  timestamps plus a jitter buffer. Video renders directly on the smooth
+  `performance.now` timeline while audio maps the same timeline into a
+  sample-rate-matched `AudioContext` through a smoothed clock offset. Brief
+  network stalls are absorbed by dropping late media rather than rebasing the
+  timeline; only sustained latency changes re-anchor playback. The same timeline
+  is kept across live reconfiguration and pause/resume.
 * **Server relay**: a small Rust (axum/tokio) server authenticates the single host
   connection with the generated token, fans out H.264 frames and Opus audio packets
   over WebSocket to all viewers, caches the latest video/audio config and GOP so
-  late joiners start immediately, and tracks viewer count and connection state.
+  late joiners start immediately, enables `TCP_NODELAY`, and tracks viewer count,
+  connection state, and viewer backlog. Sustained backlog on a slow viewer
+  connection is reported to the host, which lowers its encoder bitrate
+  adaptively and recovers gradually when the link is clear.
 * **Viewer playback** uses WebCodecs `VideoDecoder`, queues decoded frames until
   their shared-timeline presentation time, and paints them to a canvas. Audio is
   decoded with WebCodecs `AudioDecoder` and scheduled via Web Audio on the same
