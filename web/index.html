@@ -1970,8 +1970,6 @@
     let syncBaseOffsetMs = null;
     let syncMaxTsMs = -Infinity;
     let syncLockedAtPerfMs = 0;
-    let syncLateSincePerfMs = null;
-    let syncLateMinOffsetMs = null;
     let syncEarlySincePerfMs = null;
     let syncEarlyMaxOffsetMs = null;
     let paused = false;
@@ -2034,10 +2032,12 @@
     // their due time.
     const VIDEO_QUEUE_LIMIT = 30;
     const SYNC_SETTLE_MS = 1000;
-    // Normal latency growth is handled by the adaptive playback delay. Keep
-    // the automatic timeline rebase as a rare safety valve for extreme
-    // lateness beyond the playback ceiling.
-    const SYNC_LATE_THRESHOLD_MS = PLAYBACK_DELAY_MAX_MS;
+    // The timeline may only be re-anchored earlier (for example after a slow
+    // join locked onto delayed cached frames). Never chase rising arrival
+    // latency by re-anchoring later: transient queueing or congestion would
+    // otherwise permanently inflate playback latency and let Auto's decoded
+    // queue grow far beyond the configured playback delay. Late media is
+    // drawn late or dropped while the bounded adaptive delay absorbs jitter.
     const SYNC_REBASE_HOLD_MS = 2000;
     const SYNC_EARLY_THRESHOLD_MS = -40;
     const AUDIO_LATE_DROP_SEC = 0.03;
@@ -2261,8 +2261,6 @@
       // overlapping the old one.
       stopScheduledAudio();
       audioScheduledUntil = 0;
-      syncLateSincePerfMs = null;
-      syncLateMinOffsetMs = null;
       resetAdaptiveWindow();
       if (restartAdaptiveWindow && adaptiveEnabled) beginAdaptiveWindow(now);
       return true;
@@ -2313,8 +2311,6 @@
       // next audio packet as a new segment on the enlarged timeline, creating a
       // controlled short gap rather than moving already-playing nodes.
       audioScheduledUntil = 0;
-      syncLateSincePerfMs = null;
-      syncLateMinOffsetMs = null;
       resetDecayObservation();
       beginAdaptiveWindow(now);
     }
@@ -2429,8 +2425,6 @@
       syncBaseOffsetMs = null;
       syncMaxTsMs = -Infinity;
       syncLockedAtPerfMs = 0;
-      syncLateSincePerfMs = null;
-      syncLateMinOffsetMs = null;
       syncEarlySincePerfMs = null;
       syncEarlyMaxOffsetMs = null;
       stopScheduledAudio();
@@ -2561,8 +2555,6 @@
         syncBaseOffsetMs = sampleOffset;
         syncMaxTsMs = tsMs;
         syncLockedAtPerfMs = now + SYNC_SETTLE_MS;
-        syncLateSincePerfMs = null;
-        syncLateMinOffsetMs = null;
         syncEarlySincePerfMs = null;
         syncEarlyMaxOffsetMs = null;
         return;
@@ -2582,30 +2574,6 @@
       }
 
       const delta = sampleOffset - syncBaseOffsetMs;
-      if (delta > SYNC_LATE_THRESHOLD_MS) {
-        // A brief stall is absorbed by the playback buffer. Only rebase after
-        // sustained lateness, so short hiccups do not add permanent delay or
-        // cut audio.
-        if (syncLateSincePerfMs === null) {
-          syncLateSincePerfMs = now;
-          syncLateMinOffsetMs = sampleOffset;
-        } else if (sampleOffset < syncLateMinOffsetMs) {
-          syncLateMinOffsetMs = sampleOffset;
-        }
-        if (now - syncLateSincePerfMs >= SYNC_REBASE_HOLD_MS) {
-          if (syncLateMinOffsetMs - syncBaseOffsetMs > 40) {
-            syncBaseOffsetMs = syncLateMinOffsetMs;
-            stopScheduledAudio();
-            resetDecayObservation();
-          }
-          syncLateSincePerfMs = null;
-          syncLateMinOffsetMs = null;
-        }
-      } else {
-        syncLateSincePerfMs = null;
-        syncLateMinOffsetMs = null;
-      }
-
       if (delta < SYNC_EARLY_THRESHOLD_MS) {
         if (syncEarlySincePerfMs === null) {
           syncEarlySincePerfMs = now;
