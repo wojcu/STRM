@@ -55,26 +55,30 @@ The static host/viewer page is available at
   performance.now()`); audio sample count is kept aligned with that clock.
   Viewers derive a stable playback timeline from stream
   timestamps plus a per-viewer adaptive playback delay. Each viewer starts at a
-  70ms hold and raises it independently in 33ms steps (up to 250ms) when its
-  own connection needs more jitter slack. After the initial one-second sync
-  settle, stalls are evaluated in 5-second windows with a cosine time weight so
-  early stalls count much less than late stalls; a clearly poor link (30%
+  67ms hold (two theoretical 30fps frame times) and raises it independently
+  through 30fps-frame-multiple stages (67 → 100 → 133 → 167 → 200 → 233 →
+  267ms) when its own connection needs more jitter slack. After the initial
+  one-second sync settle, stalls are evaluated in 5-second windows with a cosine
+  time weight so early stalls count much less than late stalls; a clearly poor link (30%
   stalls in the first 3 seconds) raises the delay early instead of waiting for
   the full window. Stall accounting is based on frames missing their
   presentation deadline, including late-dropped frames, not on gaps in the
   source's frame cadence, so lower-fps sources and host-side capture/decode
   jitter do not inflate the viewer's delay. After a 30-second clean run, the
-  delay decays one 33ms step when raw arrival/decode timing at the next lower
-  delay still has safety headroom; video timing is always required, while audio
-  timing is included only when audio is present and producing fresh decoded
-  output. Audio packets are decoded even while the viewer is muted so muted
+  delay decays one stage (down to the 33ms minimum) when raw arrival/decode
+  timing at the next lower stage still has safety headroom; video timing is
+  always required, while audio timing is included only when audio is present
+  and producing fresh decoded output. Audio packets are decoded even while the
+  viewer is muted so muted
   viewers still contribute audio timing evidence. Any real playback stall resets
-  the decay evidence. The viewer's `Auto` toggle disables adaptation, immediately
-  fixing the delay at the 70ms minimum and accepting any resulting stalls (the
-  toggle is preserved across reconnects and resets to adaptive on page reload).
-  Video renders directly on the smooth `performance.now` timeline while audio
-  maps the same timeline into a sample-rate-matched `AudioContext` through a
-  smoothed clock offset. Brief network stalls are absorbed by dropping late
+  the decay evidence. The viewer's `Auto` toggle disables adaptation and switches
+  to fixed 0ms added buffering: no client-side frame queue or explicit timeline
+  hold, with the newest decoded frame drawn at the next refresh and any resulting
+  stalls accepted (the toggle is preserved across reconnects and resets to Auto
+  at 67ms on page reload). Video renders directly on the smooth
+  `performance.now` timeline while audio maps the same timeline into a
+  sample-rate-matched `AudioContext` through a smoothed clock offset. Brief
+  network stalls are absorbed by dropping late
   media rather than rebasing the timeline; only sustained latency beyond the
   playback ceiling re-anchors playback. The same timeline is kept across live
   reconfiguration and pause/resume.
@@ -86,17 +90,19 @@ The static host/viewer page is available at
   connection state, and viewer backlog. Sustained backlog on a slow viewer
   connection is reported to the host, which lowers its encoder bitrate
   adaptively and recovers gradually when the link is clear.
-* **Viewer playback** uses WebCodecs `VideoDecoder`, queues decoded frames until
-  their shared-timeline presentation time, and paints them to a canvas. Audio is
-  decoded with WebCodecs `AudioDecoder` and scheduled via Web Audio on the same
-  timeline; decoding continues while muted so timing evidence remains available.
+* **Viewer playback** uses WebCodecs `VideoDecoder`: in Auto mode, decoded
+  frames wait in a queue until their shared-timeline presentation time; in Fixed
+  mode no client buffer is added and the newest decoded frame is painted on the
+  next refresh. Audio is decoded with WebCodecs `AudioDecoder` and scheduled via
+  Web Audio on the same timeline; decoding continues while muted so timing
+  evidence remains available.
   Viewers start muted; the bottom playback bar provides play/pause, mute and a
   volume slider, plus fullscreen. A small bottom-left dot shows measured
   capture-to-display perceived latency (median timestamp-to-display age over
   the last 2s, assuming host and viewer system clocks are reasonably
-  synchronized), shifting from green at 70ms to red at 250ms with the exact
-  value on hover. The adaptive toggle shows the active delay while Auto is
-  enabled (for example `Auto 103ms`) and `Fixed 70ms` when disabled. No
+  synchronized), shifting from green at 33ms or below to red at 267ms with the
+  exact value on hover. The adaptive toggle shows the active delay while Auto is
+  enabled (for example `Auto 100ms`) and `Fixed 0ms` when disabled. No
   external JS/CSS/fonts are
   used. Viewers automatically reconnect with backoff and recover from the
   cached GOP/keyframe.
@@ -347,9 +353,6 @@ to reduce frame rate first, quality second, and never give up latency.
   refresh timing), rise immediately, and decay by 15ms/s. Show newest frame
   whose deadline passed; tolerate ±4ms refresh drift; if even fastest frames
   exceed the cap, draw as soon as decoded.
-- Revisit the `Auto` off semantics if adopting a zero-hold mode: the current
-  product behavior fixes it at the 70ms minimum; a zero-hold mode is a
-  behavior change to decide before adopting this engine.
 - Use 10ms Opus packets with a small AudioWorklet buffer adjusting speed by at
   most 0.5%; let audio trail video by up to 60ms rather than delaying video.
 - Extend the single measured-latency dot to p95 and add freeze indicators in

@@ -431,7 +431,7 @@
           </button>
           <input id="viewer-volume" class="volume-slider" type="range" min="0" max="100" step="1" value="100" aria-label="Volume">
         </div>
-        <button id="viewer-adaptive" class="btn icon player-btn" type="button" title="Adaptive playback delay: on, currently 70 ms" aria-label="Disable adaptive playback delay" aria-pressed="true">Auto 70ms</button>
+        <button id="viewer-adaptive" class="btn icon player-btn" type="button" title="Adaptive playback delay: on, currently 67 ms" aria-label="Disable adaptive playback delay" aria-pressed="true">Auto 67ms</button>
         <button id="viewer-fullscreen" class="btn icon player-btn" type="button" title="Toggle fullscreen" aria-label="Toggle fullscreen" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>
         </button>
@@ -1979,23 +1979,27 @@
     // playbackDelayMs) drives video directly, while audio schedules against the
     // same timeline through a smoothed mapping into the AudioContext clock.
     //
-    // Each viewer starts with a small playback hold and grows it in 33ms steps
-    // when its own connection cannot keep up. A 5s observation window weights
-    // stalls later in the window more heavily, because early stalls are mostly
+    // Each viewer starts with a two-frame (at 30fps) playback hold and grows
+    // it through explicit 30fps-frame multiples when its own connection
+    // cannot keep up. A 5s observation window weights stalls later in the
+    // window more heavily, because early stalls are mostly
     // startup/keyframe/decode warm-up. Very poor links are caught after 3s
     // instead of waiting for the full window.
     //
-    // After a long clean period, the delay can decay one 33ms step when raw
-    // arrival/decode timing at the next lower delay still has comfortable
-    // headroom. Video is always required for decay; audio timing is included
-    // only while audio is present and yielding fresh decoded output, so muted
-    // and video-only streams can decay on video evidence alone.
+    // After a long clean period, the delay can decay one stage (eventually to
+    // the 33ms floor) when raw arrival/decode timing at the next lower stage
+    // still has comfortable headroom. Video is always required for decay;
+    // audio timing is included only while audio is present and yielding fresh
+    // decoded output, so muted and video-only streams can decay on video
+    // evidence alone.
     //
-    // Viewers can disable adaptation with the Auto toggle. That immediately
-    // fixes playback at the 70ms minimum and accepts any resulting stalls.
-    const PLAYBACK_DELAY_START_MS = 70;
-    const PLAYBACK_DELAY_STEP_MS = 33;
-    const PLAYBACK_DELAY_MAX_MS = 250;
+    // Viewers can disable adaptation with the Auto toggle. That switches to
+    // fixed 0ms added buffering: no client frame queue or explicit timeline
+    // hold, accepting any resulting stalls.
+    const ADAPTIVE_STAGES_MS = [33, 67, 100, 133, 167, 200, 233, 267];
+    const ADAPTIVE_START_STAGE_INDEX = 1;
+    const FIXED_PLAYBACK_DELAY_MS = 0;
+    const PLAYBACK_DELAY_MAX_MS = ADAPTIVE_STAGES_MS[ADAPTIVE_STAGES_MS.length - 1];
     const ADAPTIVE_WINDOW_MS = 5000;
     const ADAPTIVE_EARLY_CHECK_MS = 3000;
     const ADAPTIVE_EARLY_STALL_RATIO = 0.30;
@@ -2007,16 +2011,21 @@
     const DECAY_AUDIO_FRESH_MS = 1000;
     const DECAY_MAX_VIRTUAL_STALL_RATIO = 0.005;
     const DECAY_VIDEO_SAFETY_MS = 10;
-    const DECAY_AUDIO_SAFETY_MS = 20;
+    // Opus packet timestamps mark the start of 20ms capture buffers while the
+    // encoded packet is delivered at their end, so the 33ms stage has only a
+    // few milliseconds of audio headroom even on a clean link. Keep a minimal
+    // scheduling margin so the 33ms floor remains reachable; real stalls still
+    // bump it back up.
+    const DECAY_AUDIO_SAFETY_MS = 2;
     const VIDEO_RENDER_LEAD_MS = 8;
     const VIDEO_STALL_LATE_MS = 25;
     const PERCEIVED_LATENCY_WINDOW_MS = 2000;
     const PERCEIVED_LATENCY_UI_MS = 250;
-    const LATENCY_DOT_GREEN_MS = PLAYBACK_DELAY_START_MS;
+    const LATENCY_DOT_GREEN_MS = ADAPTIVE_STAGES_MS[0];
     const LATENCY_DOT_RED_MS = PLAYBACK_DELAY_MAX_MS;
     const EPOCH_TIMESTAMP_MIN_MS = 1e11;
-    // Must comfortably exceed the maximum adaptive delay at 60 fps (~15
-    // frames at 250ms); otherwise steady-state arrivals evict frames before
+    // Must comfortably exceed the maximum adaptive delay at 60 fps (~17
+    // frames at 267ms); otherwise steady-state arrivals evict frames before
     // their due time.
     const VIDEO_QUEUE_LIMIT = 30;
     const SYNC_SETTLE_MS = 1000;
@@ -2032,7 +2041,8 @@
     const AUDIO_START_LEAD_SEC = 0.015;
     const AUDIO_FADE_IN_SEC = 0.005;
 
-    let playbackDelayMs = PLAYBACK_DELAY_START_MS;
+    let adaptiveStageIndex = ADAPTIVE_START_STAGE_INDEX;
+    let playbackDelayMs = ADAPTIVE_STAGES_MS[adaptiveStageIndex];
     let perceivedLatencyMs = null;
     let perceivedLatencySamples = [];
     let perceivedLatencyLastUiMs = -Infinity;
@@ -2199,20 +2209,25 @@
       adaptiveButton.setAttribute('aria-pressed', adaptiveEnabled ? 'true' : 'false');
       adaptiveButton.title = adaptiveEnabled
         ? 'Adaptive playback delay: on, currently ' + playbackDelayMs
-          + ' ms (70–250 ms); click to fix at 70 ms'
+          + ' ms (' + ADAPTIVE_STAGES_MS[0] + '–' + PLAYBACK_DELAY_MAX_MS
+          + ' ms); click for fixed ' + FIXED_PLAYBACK_DELAY_MS + ' ms'
         : 'Adaptive playback delay: off; fixed at ' + playbackDelayMs
-          + ' ms; click to re-enable';
+          + ' ms (no added buffer); click to enable adaptive (starts at '
+          + ADAPTIVE_STAGES_MS[ADAPTIVE_START_STAGE_INDEX] + ' ms)';
       adaptiveButton.setAttribute('aria-label', adaptiveEnabled
         ? 'Disable adaptive playback delay, currently ' + playbackDelayMs + ' ms'
         : 'Enable adaptive playback delay, fixed at ' + playbackDelayMs + ' ms');
     }
 
-    function lowerPlaybackDelayTo(nextDelayMs, restartAdaptiveWindow, now = performance.now()) {
-      const clamped = Math.max(PLAYBACK_DELAY_START_MS, Math.min(PLAYBACK_DELAY_MAX_MS, nextDelayMs));
-      if (clamped >= playbackDelayMs) return false;
+    function applyPlaybackDelayChange(nextDelayMs, restartAdaptiveWindow, now = performance.now()) {
+      const clamped = Math.max(FIXED_PLAYBACK_DELAY_MS, Math.min(PLAYBACK_DELAY_MAX_MS, nextDelayMs));
+      if (clamped === playbackDelayMs) {
+        updateAdaptiveToggle();
+        return false;
+      }
       playbackDelayMs = clamped;
       updateAdaptiveToggle();
-      // Lowering the shared timeline moves audio earlier. Drop already-scheduled
+      // Moving the shared timeline requires dropping already-scheduled audio
       // nodes so the next decoded packet starts on the new timeline instead of
       // overlapping the old one.
       stopScheduledAudio();
@@ -2224,6 +2239,17 @@
       return true;
     }
 
+    function setAdaptiveStageIndex(index, restartAdaptiveWindow, now = performance.now()) {
+      const clampedIndex = Math.max(0, Math.min(ADAPTIVE_STAGES_MS.length - 1, index));
+      if (clampedIndex === adaptiveStageIndex) return false;
+      adaptiveStageIndex = clampedIndex;
+      return applyPlaybackDelayChange(
+        ADAPTIVE_STAGES_MS[adaptiveStageIndex],
+        restartAdaptiveWindow,
+        now,
+      );
+    }
+
     function setAdaptivePlaybackEnabled(enabled) {
       enabled = !!enabled;
       if (adaptiveEnabled === enabled) {
@@ -2231,9 +2257,11 @@
         return;
       }
       adaptiveEnabled = enabled;
-      if (!adaptiveEnabled && playbackDelayMs > PLAYBACK_DELAY_START_MS) {
-        lowerPlaybackDelayTo(PLAYBACK_DELAY_START_MS, false);
-      } else {
+      adaptiveStageIndex = ADAPTIVE_START_STAGE_INDEX;
+      const nextDelayMs = adaptiveEnabled
+        ? ADAPTIVE_STAGES_MS[adaptiveStageIndex]
+        : FIXED_PLAYBACK_DELAY_MS;
+      if (!applyPlaybackDelayChange(nextDelayMs, false)) {
         resetAdaptiveWindow();
       }
       updateAdaptiveToggle();
@@ -2244,12 +2272,13 @@
         resetDecayObservation();
         return;
       }
-      if (playbackDelayMs >= PLAYBACK_DELAY_MAX_MS) {
+      if (adaptiveStageIndex >= ADAPTIVE_STAGES_MS.length - 1) {
         resetDecayObservation();
         beginAdaptiveWindow(now);
         return;
       }
-      playbackDelayMs = Math.min(PLAYBACK_DELAY_MAX_MS, playbackDelayMs + PLAYBACK_DELAY_STEP_MS);
+      adaptiveStageIndex += 1;
+      playbackDelayMs = ADAPTIVE_STAGES_MS[adaptiveStageIndex];
       updateAdaptiveToggle();
       // Existing audio sources remain scheduled on the old timeline. Treat the
       // next audio packet as a new segment on the enlarged timeline, creating a
@@ -2309,7 +2338,7 @@
 
     function decayWindowEligible(now) {
       if (!adaptiveEnabled) return false;
-      if (playbackDelayMs <= PLAYBACK_DELAY_START_MS) return false;
+      if (adaptiveStageIndex <= 0) return false;
       if (paused || document.hidden) return false;
       if (!lastStatus || !lastStatus.live) return false;
       if (syncBaseOffsetMs === null || !Number.isFinite(syncBaseOffsetMs)) return false;
@@ -2320,7 +2349,7 @@
       if (!adaptiveEnabled) return;
       if (!Number.isFinite(timestampUs) || timestampUs < 0) return;
       if (!decayWindowEligible(readyAtPerfMs)) return;
-      const candidateDelayMs = playbackDelayMs - PLAYBACK_DELAY_STEP_MS;
+      const candidateDelayMs = ADAPTIVE_STAGES_MS[adaptiveStageIndex - 1];
       const candidateDuePerfMs = timestampUs / 1000 + syncBaseOffsetMs + candidateDelayMs;
       if (!Number.isFinite(candidateDuePerfMs)) return;
       if (!decayObservation.active) beginDecayWindow(readyAtPerfMs);
@@ -2337,11 +2366,11 @@
     }
 
     function decayAdaptivePlaybackDelay(now) {
-      if (!adaptiveEnabled || playbackDelayMs <= PLAYBACK_DELAY_START_MS) {
+      if (!adaptiveEnabled || adaptiveStageIndex <= 0) {
         resetDecayObservation();
         return;
       }
-      lowerPlaybackDelayTo(playbackDelayMs - PLAYBACK_DELAY_STEP_MS, true, now);
+      setAdaptiveStageIndex(adaptiveStageIndex - 1, true, now);
     }
 
     function evaluateDecayWindow(now) {
@@ -2354,7 +2383,7 @@
         && now - audio.lastSamplePerfMs <= DECAY_AUDIO_FRESH_MS;
       const audioOk = !audioFresh
         || audio.virtualStalls / audio.samples <= DECAY_MAX_VIRTUAL_STALL_RATIO;
-      if (videoOk && audioOk && playbackDelayMs > PLAYBACK_DELAY_START_MS) {
+      if (videoOk && audioOk && adaptiveStageIndex > 0) {
         decayAdaptivePlaybackDelay(now);
         return true;
       }
@@ -2377,8 +2406,8 @@
       syncEarlyMaxOffsetMs = null;
       stopScheduledAudio();
       resetPerceivedLatency();
-      // Preserve playbackDelayMs and the adaptive toggle across reconnects;
-      // a page refresh restores the default adaptive mode at 70ms.
+      // Preserve playbackDelayMs, the adaptive stage, and the adaptive toggle
+      // across reconnects; a page refresh restores Auto at 67ms.
       resetAdaptiveWindow();
     }
 
@@ -2955,6 +2984,18 @@
       rafId = 0;
       if (paused) return;
       const now = performance.now();
+      if (!adaptiveEnabled) {
+        if (!videoQueue.length) return;
+        // Fixed mode adds no presentation hold: draw the newest decoded frame
+        // at this refresh and discard anything older.
+        const selected = videoQueue[videoQueue.length - 1];
+        for (let i = 0; i < videoQueue.length - 1; i++) {
+          try { videoQueue[i].close(); } catch (_) {}
+        }
+        videoQueue.length = 0;
+        drawVideoFrame(selected, false, now);
+        return;
+      }
       const dueThreshold = now + VIDEO_RENDER_LEAD_MS;
       let selected = null;
       let selectedDue = 0;
@@ -2999,6 +3040,16 @@
           try { pendingFrame.close(); } catch (_) {}
         }
         pendingFrame = frame;
+        return;
+      }
+      if (!adaptiveEnabled) {
+        // Fixed mode never queues frames: keep only the newest pending frame.
+        for (const queued of videoQueue) {
+          try { queued.close(); } catch (_) {}
+        }
+        videoQueue.length = 0;
+        videoQueue.push(frame);
+        requestRenderTick();
         return;
       }
       videoQueue.push(frame);
