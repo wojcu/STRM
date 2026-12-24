@@ -819,22 +819,28 @@
         'avc1.6400' + level, // High
         'avc1.4200' + level, // Baseline
       ];
-      for (const codec of candidates) {
-        const config = {
-          codec,
-          width,
-          height,
-          bitrate,
-          framerate: fps,
-          latencyMode: 'realtime',
-          avc: { format: 'avc' },
-        };
-        try {
-          const support = await VideoEncoder.isConfigSupported(config);
-          if (support && support.supported) {
-            return { config, codec };
-          }
-        } catch (_) {}
+      // Prefer constant bitrate mode; it avoids large variable-bitrate peaks
+      // and is required for some hardware encoder paths. Fall back to the
+      // browser default if a platform rejects bitrateMode.
+      for (const bitrateMode of ['constant', null]) {
+        for (const codec of candidates) {
+          const config = {
+            codec,
+            width,
+            height,
+            bitrate,
+            framerate: fps,
+            latencyMode: 'realtime',
+            avc: { format: 'avc' },
+          };
+          if (bitrateMode) config.bitrateMode = bitrateMode;
+          try {
+            const support = await VideoEncoder.isConfigSupported(config);
+            if (support && support.supported) {
+              return { config, codec };
+            }
+          } catch (_) {}
+        }
       }
       return null;
     }

@@ -28,7 +28,8 @@ The static host/viewer page is available at
   This works the same way on macOS, Windows, and Linux without native server capture
   dependencies.
 * **Host encoding** uses WebCodecs `VideoEncoder` (H.264, AVCC format, realtime
-  latency mode, 1s keyframe interval). Settings for frame rate (30/60), max
+  latency mode, constant bitrate mode when supported with fallback to the
+  browser default, 1s keyframe interval). Settings for frame rate (30/60), max
   output width, and bitrate/quality are in the host page and can be changed
   while live without stopping and restarting: the host reconfigures its
   encoder, emits a fresh config and keyframe, and viewers switch automatically.
@@ -284,11 +285,11 @@ to reduce frame rate first, quality second, and never give up latency.
 
 ### Encoder, keyframes, and decoder header
 
-- Tune `pickEncoderConfig`: set `bitrateMode: 'constant'`, try GPU before
-  software and High → Main → Constrained Baseline, optionally with two frame
-  layers (`scalabilityMode: 'L1T2'`) before single-layer candidates, keeping
-  today's config as the last resort. Surface the selected codec/hardware/layers
-  on the host page.
+- Tune `pickEncoderConfig`: try GPU before software and High → Main →
+  Constrained Baseline, optionally with two frame layers
+  (`scalabilityMode: 'L1T2'`) before single-layer candidates, keeping today's
+  config as the last resort. Surface the selected codec/hardware/layers on the
+  host page.
 - Reduce keyframe spikes: keyframes only on encoder start or when the server
   requests one; remove periodic, join, and bitrate-cut keyframes. Keep requests
   pending until a keyframe is emitted. New viewers receive config plus a fresh
